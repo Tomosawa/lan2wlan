@@ -47,6 +47,8 @@ pub mod desktop_exit;
 mod desktop_exit_proxy;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod desktop_exit_service;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod desktop_exit_tun;
 pub mod diagnostics;
 pub mod dns;
 pub(crate) mod dplpmtud;

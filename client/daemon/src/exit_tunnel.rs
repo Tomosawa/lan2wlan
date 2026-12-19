@@ -20,7 +20,7 @@ use crate::control::exit::{ExitControl, ExitControlError, ExitGrant};
 mod direct;
 use direct::ExitDirect;
 
-const MAX_PACKET: usize = 1280;
+pub(crate) const MAX_PACKET: usize = 1280;
 const MAX_CIPHERTEXT: usize = MAX_PACKET + 32;
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(600);
@@ -52,6 +52,7 @@ type Result<T> = std::result::Result<T, ExitTunnelError>;
 
 pub struct ExitRelayEndpoint {
     pub address: String,
+    pub tls_server_name: Option<String>,
     pub audience: String,
     pub physical_interface: String,
     pub ca_certificate: Option<PathBuf>,
@@ -145,6 +146,7 @@ impl ExitRelayTunnel {
         let config = RelayClientConfig {
             relay_ticket: Some(ticket.ticket),
             outbound_interface: Some(endpoint.physical_interface.clone()),
+            tls_server_name: endpoint.tls_server_name.clone(),
             tls_ca_cert_path: endpoint.ca_certificate.clone(),
             max_frame_payload: 4096,
             cmd_queue_capacity: 32,

@@ -214,6 +214,7 @@ const VIRTUAL_CAPTURE_PREFIXES: &[&str] = &[
     "tailscale",
     "ipsec",
     "tunl",
+    "lan2wlan-exit",
 ];
 
 /// Read proxy URLs from the environment.

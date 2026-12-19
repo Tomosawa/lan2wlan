@@ -173,6 +173,37 @@ impl ExitControl {
         self.session.is_current()
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(crate) async fn pin_addresses(&mut self) -> Result<Vec<SocketAddr>> {
+        let host = self.base.host_str().ok_or(ExitControlError::Invalid)?;
+        let port = self
+            .base
+            .port_or_known_default()
+            .ok_or(ExitControlError::Invalid)?;
+        let addresses = crate::desktop_exit_tun::resolve(host, port)
+            .await
+            .map_err(|_| ExitControlError::ControlFailed)?;
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve_to_addrs(host, &addresses);
+        #[cfg(target_os = "macos")]
+        let interface = addresses.iter().find(|address| !address.ip().is_loopback())
+            .and_then(|address| p2pnet_netbind::resolve_route(address.ip()))
+            .and_then(|route| route.interface_name)
+            .filter(|name| !crate::netenv::is_virtual_capture_interface(name, &[]));
+        #[cfg(target_os = "macos")]
+        let builder = if let Some(interface) = interface {
+            builder.interface(&interface)
+        } else {
+            builder
+        };
+        self.client = builder
+            .build()
+            .map_err(|_| ExitControlError::ControlFailed)?;
+        Ok(addresses)
+    }
+
     pub async fn catalog(&self, after: Option<&str>) -> Result<ExitCatalog> {
         if after.is_some_and(|id| !valid_id(id)) {
             return Err(ExitControlError::Invalid);

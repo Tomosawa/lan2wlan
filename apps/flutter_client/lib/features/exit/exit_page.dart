@@ -31,6 +31,7 @@ class ExitPageState extends State<ExitPage> {
   bool _busy = false;
   bool _reading = false;
   bool _systemProxy = false;
+  bool _tun = true;
   int _generation = 0;
 
   String _t(String zh, String en) => AppStringsScope.of(context).isZh ? zh : en;
@@ -56,12 +57,14 @@ class ExitPageState extends State<ExitPage> {
     String action, {
     String? gateway,
     String? password,
+    String? mode,
     String? after,
   }) => widget.api.exitRequest(
     widget.diagnosticsUrl,
     action,
     gateway: gateway,
     password: password,
+    mode: mode,
     after: after,
   );
 
@@ -105,7 +108,12 @@ class ExitPageState extends State<ExitPage> {
     }
   }
 
-  Future<void> _act(String action, {String? gateway, String? password}) async {
+  Future<void> _act(
+    String action, {
+    String? gateway,
+    String? password,
+    String? mode,
+  }) async {
     if (_busy) return;
     _generation++;
     setState(() {
@@ -113,16 +121,18 @@ class ExitPageState extends State<ExitPage> {
       _failure = null;
     });
     try {
-      if (action == 'stop' &&
-          _systemProxy &&
-          !await ExitSystemProxy.restore()) {
-        if (mounted) setState(() => _failure = 'exit_proxy_settings');
-        return;
+      if (_systemProxy) {
+        if (!await ExitSystemProxy.restore()) {
+          if (mounted) setState(() => _failure = 'exit_proxy_settings');
+          return;
+        }
+        if (mounted) setState(() => _systemProxy = false);
       }
       final status = await _request(
         action,
         gateway: gateway,
         password: password,
+        mode: mode,
       );
       if (!mounted) return;
       setState(() {
@@ -175,7 +185,12 @@ class ExitPageState extends State<ExitPage> {
           )
         : '';
     if (password != null && mounted) {
-      await _act('connect', gateway: id, password: password);
+      await _act(
+        'connect',
+        gateway: id,
+        password: password,
+        mode: _tun ? 'tun' : 'proxy',
+      );
     }
   }
 
@@ -185,6 +200,7 @@ class ExitPageState extends State<ExitPage> {
     'connecting' => _t('正在连接', 'Connecting'),
     'reconnecting' => _t('正在重连', 'Reconnecting'),
     'proxy_unavailable' => _t('本地代理不可用', 'Local proxy unavailable'),
+    'tun_unavailable' => _t('TUN 网卡不可用', 'TUN adapter unavailable'),
     'authorization_ended' ||
     'registration_changed' => _t('授权已结束', 'Authorization ended'),
     _ => _t('正在读取状态', 'Reading status'),
@@ -204,6 +220,10 @@ class ExitPageState extends State<ExitPage> {
       'The server needs a TLS relay.',
     ),
     'exit_worker_missing' => _t('客户端缺少出口组件。', 'The exit component is missing.'),
+    'exit_tun_unavailable' => _t(
+      '无法设置 TUN 网卡、路由或 DNS。请检查网络扩展或现有 VPN 后重试。',
+      'Could not configure TUN, routing, or DNS. Check other VPNs and retry.',
+    ),
     'exit_invalid' => _t('连接密码最多 72 字节。', 'A password can be up to 72 bytes.'),
     'exit_proxy_settings' => _t(
       '无法更新 Windows 系统代理。',
@@ -310,6 +330,23 @@ class ExitPageState extends State<ExitPage> {
                 child: Text(_t('开始共享', 'Start sharing')),
               ),
             ] else ...[
+              SegmentedButton<bool>(
+                segments: [
+                  ButtonSegment(
+                    value: true,
+                    label: Text(_t('全局 TUN', 'Global TUN')),
+                  ),
+                  ButtonSegment(
+                    value: false,
+                    label: Text(_t('HTTP 代理', 'HTTP proxy')),
+                  ),
+                ],
+                selected: {_tun},
+                onSelectionChanged: _busy
+                    ? null
+                    : (mode) => setState(() => _tun = mode.single),
+              ),
+              const SizedBox(height: AppTokens.space12),
               Text(
                 _t('可用出口', 'Available exits'),
                 style: Theme.of(context).textTheme.titleMedium,
@@ -369,6 +406,16 @@ class ExitPageState extends State<ExitPage> {
                 title: Text(peer['id'] as String),
                 trailing: Text(_path(peer['direct'])),
               ),
+          ] else if (_status?['mode'] == 'tun') ...[
+            const SizedBox(height: AppTokens.space12),
+            Text(
+              _status?['phase'] == 'connected'
+                  ? '${_t('全局 TUN', 'Global TUN')} · ${_path(_status?['direct'])}'
+                  : _t(
+                      '已接管的流量暂停，断开可恢复本机网络。',
+                      'Captured traffic is paused. Disconnect to restore local routing.',
+                    ),
+            ),
           ] else if (proxy is int) ...[
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -395,6 +442,13 @@ class ExitPageState extends State<ExitPage> {
                   _systemProxy
                       ? _t('恢复 Windows 代理设置', 'Restore Windows proxy settings')
                       : _t('设为 Windows 系统代理', 'Use as Windows system proxy'),
+                ),
+              ),
+            if (!ExitSystemProxy.supported)
+              Text(
+                _t(
+                  '在系统网络设置或应用中手动填写此地址。',
+                  'Set this address in system network settings or in your app.',
                 ),
               ),
           ],

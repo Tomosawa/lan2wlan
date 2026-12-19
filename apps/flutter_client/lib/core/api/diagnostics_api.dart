@@ -521,6 +521,7 @@ extension DiagnosticsExitRequests on DiagnosticsApi {
     String diagnosticsUrl,
     String action, {
     String? gateway,
+    String? mode,
     String? password,
     String? after,
   }) async {
@@ -538,7 +539,7 @@ extension DiagnosticsExitRequests on DiagnosticsApi {
       );
     }
     final method = action == 'status' || action == 'catalog' ? 'GET' : 'POST';
-    const timeout = Duration(seconds: 14);
+    final timeout = Duration(seconds: action == 'connect' ? 48 : 14);
     final request = await _client
         .openUrl(method, uri)
         .timeout(DiagnosticsApi._requestTimeout);
@@ -548,6 +549,9 @@ extension DiagnosticsExitRequests on DiagnosticsApi {
     await _authorize(request).timeout(DiagnosticsApi._requestTimeout);
     if (gateway != null) {
       request.headers.set('X-P2WLAN-Exit-Gateway', gateway);
+    }
+    if (mode != null) {
+      request.headers.set('X-P2WLAN-Exit-Mode', mode);
     }
     if (password != null && password.isNotEmpty) {
       request.headers.set(

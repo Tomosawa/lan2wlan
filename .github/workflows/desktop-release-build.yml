@@ -50,6 +50,16 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Verify native macOS TUN route ownership
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$(cargo test -p p2wlan-daemon --lib --release --locked --no-run \
+            --target '${{ matrix.rust_target }}' --message-format=json | \
+            jq -s -er '[.[] | select(.profile.test and .target.name == "p2pnet_daemon" and .executable)] | last.executable')"
+          "$binary" desktop_exit_tun::tests
+          sudo -n "$binary" --ignored --exact desktop_exit_tun::tests::installs_and_releases_native_routes
+
       - name: Enable macOS desktop
         working-directory: apps/flutter_client
         run: flutter config --enable-macos-desktop
@@ -194,6 +204,22 @@ jobs:
 
       - name: Build Windows daemon and CLI
         run: cargo build -p p2wlan-daemon -p p2wlan-cli --release
+
+      - name: Verify native Windows TUN route ownership
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $messages = cargo test -p p2wlan-daemon --lib --release --locked --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the TUN tests' }
+          $binary = $messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.profile.test -and $_.target.name -eq 'p2pnet_daemon' -and $_.executable } |
+            Select-Object -Last 1 -ExpandProperty executable
+          if (!$binary) { throw 'Could not locate the TUN tests' }
+          & apps/flutter_client/scripts/fetch_wintun.ps1 -DestinationDirectory (Split-Path $binary) -Architecture amd64
+          & $binary desktop_exit_tun::tests
+          if ($LASTEXITCODE -ne 0) { throw 'TUN unit tests failed' }
+          & $binary --ignored --exact desktop_exit_tun::tests::installs_and_releases_native_routes
+          if ($LASTEXITCODE -ne 0) { throw 'TUN route ownership test failed' }
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:

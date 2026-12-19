@@ -551,7 +551,7 @@ async fn desktop_exit_request(
     query: Option<&str>,
     headers: &str,
 ) -> (u16, String) {
-    use crate::desktop_exit_service::ExitAction;
+    use crate::desktop_exit_service::{ExitAction, ExitMode};
     use base64::{engine::general_purpose::STANDARD, Engine};
 
     let error = |status, code| (status, serde_json::json!({"error_code":code}).to_string());
@@ -595,9 +595,15 @@ async fn desktop_exit_request(
             else {
                 return error(400, "exit_invalid");
             };
+            let mode = match header("X-P2WLAN-Exit-Mode") {
+                Ok(Some("tun")) => ExitMode::Tun,
+                Ok(None | Some("proxy")) => ExitMode::Proxy,
+                _ => return error(400, "exit_invalid_mode"),
+            };
             ExitAction::Connect {
                 gateway: gateway.to_owned(),
                 password,
+                mode,
             }
         }
         _ => return error(403, "exit_forbidden"),

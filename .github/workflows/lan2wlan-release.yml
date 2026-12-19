@@ -60,8 +60,18 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.')
     uses: ./.github/workflows/windows-server-bundle.yml
 
+  linux-clients:
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.')
+    uses: ./.github/workflows/linux-client-bundles.yml
+
+  linux-server:
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.')
+    uses: ./.github/workflows/linux-server-bundles.yml
+    with:
+      preview-version: ${{ format('server-{0}', github.ref_name) }}
+
   publish:
-    needs: [quality, desktop, windows-server]
+    needs: [quality, desktop, windows-server, linux-clients, linux-server]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -69,16 +79,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: lan2wlan-*
           path: release-assets
           merge-multiple: true
-      - name: Verify all four install packages
+      - name: Verify all client and server packages
         working-directory: release-assets
         run: |
           python3 - <<'PY'
           import hashlib
           import json
           import os
+          import tarfile
           from pathlib import Path
 
           expected = {
@@ -86,6 +96,11 @@ jobs:
               "lan2wlan-macos-x64.dmg": ("macos", "x64"),
               "lan2wlan-macos-arm64.dmg": ("macos", "arm64"),
               "lan2wlan-server-windows-x64-setup.exe": ("windows-server", "x64"),
+              "p2wlan-linux-x64.tar.gz": ("linux", "x64"),
+              "p2wlan-linux-x64-cli.tar.gz": ("linux-cli", "x64"),
+              "p2wlan-linux-arm64-cli.tar.gz": ("linux-cli", "arm64"),
+              "p2wlan-server-linux-amd64.tar.gz": ("linux-server", "amd64"),
+              "p2wlan-server-linux-arm64.tar.gz": ("linux-server", "arm64"),
           }
           totals = []
           for name, (platform, arch) in sorted(expected.items()):
@@ -104,7 +119,21 @@ jobs:
               }
               if any(metadata.get(key) != value for key, value in checks.items()):
                   raise SystemExit(f"Package metadata mismatch for {name}")
-              totals.append(f"{digest}  {name}\n")
+              checksum = f"{digest}  {name}\n"
+              if platform in {"linux-cli", "linux-server"}:
+                  if Path(name + ".sha256").read_text(encoding="ascii") != checksum:
+                      raise SystemExit(f"Invalid standalone checksum for {name}")
+              if platform == "linux-server":
+                  with tarfile.open(artifact) as archive:
+                      identity = archive.extractfile("BUILD-METADATA.txt").read().decode().splitlines()
+                  server_version = "server-" + checks["tag"]
+                  if identity[:3] != [f"version={server_version}", f"commit={checks['source_sha']}", f"arch={arch}"]:
+                      raise SystemExit(f"Embedded server identity mismatch for {name}")
+              totals.append(checksum)
+          package_files = {file.name for file in Path.cwd().iterdir()
+                           if file.name.endswith((".exe", ".dmg", ".tar.gz"))}
+          if package_files != set(expected):
+              raise SystemExit(f"Unexpected package files: {package_files - set(expected)}")
           Path("SHA256SUMS.txt").write_text("".join(totals), encoding="ascii")
           PY
       - name: Upload draft and publish after all assets are present
@@ -120,8 +149,8 @@ jobs:
               args+=(--prerelease)
             fi
             gh release create "$GITHUB_REF_NAME" "${args[@]}" \
-              --notes "Windows client and server installers, plus Intel and Apple Silicon macOS disk images. The macOS app uses ad-hoc signing. Exit routing currently supports HTTP and HTTPS proxy traffic."
+              --notes "Windows and macOS clients include global TUN and HTTP exit modes. This preview also includes the Linux x64 desktop bundle, Linux x64/arm64 CLI packages, and Windows x64 and Linux amd64/arm64 server bundles. The macOS disk images use ad-hoc signing. For native Linux server installation from this preview, use the downloaded archive and its checksum with install-server.sh --archive."
           fi
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-            ./*.exe ./*.dmg ./*.metadata.json SHA256SUMS.txt
+            ./*.exe ./*.dmg ./*.tar.gz ./*.tar.gz.sha256 ./*.metadata.json SHA256SUMS.txt
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

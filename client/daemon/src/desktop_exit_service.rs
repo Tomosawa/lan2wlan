@@ -2,7 +2,7 @@
 //! authenticated loopback listener and cannot outlive the daemon.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,11 +16,22 @@ use crate::control::exit::{ExitControl, ExitControlError, ExitGrant};
 use crate::control::{ControlClient, RelayCatalogEntry};
 use crate::desktop_exit::{serve_exit_grant, ExitPathState};
 use crate::desktop_exit_proxy::StableExitProxy;
+use crate::desktop_exit_tun::{self, TunExit, ADDRESS_V4, ADDRESS_V6};
 use crate::exit_forwarder::{ExitForwarder, ForwardingNetwork, PhysicalUplink};
 use crate::exit_tunnel::ExitRelayEndpoint;
 
+mod consumer;
+use consumer::Consumer;
+
 const POLL: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ExitMode {
+    Proxy,
+    Tun,
+}
 
 pub(crate) enum ExitAction {
     Status,
@@ -29,6 +40,7 @@ pub(crate) enum ExitAction {
     Connect {
         gateway: String,
         password: Zeroizing<String>,
+        mode: ExitMode,
     },
     Stop,
 }
@@ -39,6 +51,7 @@ struct Status {
     phase: &'static str,
     gateway: Option<String>,
     proxy_port: Option<u16>,
+    mode: Option<ExitMode>,
     direct: bool,
     peers: Vec<Peer>,
 }
@@ -68,13 +81,18 @@ pub(crate) struct ExitDesktop {
 
 enum Selection {
     Gateway,
-    Client { grant_id: String },
+    Client(watch::Receiver<String>),
 }
 
 struct Active {
     selection: Selection,
     view: watch::Receiver<Status>,
     task: JoinHandle<()>,
+}
+
+enum ConsumerPort {
+    Proxy(StableExitProxy),
+    Tun(TunExit),
 }
 
 impl Drop for Active {
@@ -87,7 +105,7 @@ impl ExitDesktopHandle {
     pub(crate) async fn request(&self, action: ExitAction) -> Result<serde_json::Value> {
         let (reply, wait) = oneshot::channel();
         self.0.try_send((action, reply)).map_err(|_| "exit_busy")?;
-        tokio::time::timeout(Duration::from_secs(12), wait)
+        tokio::time::timeout(Duration::from_secs(45), wait)
             .await
             .map_err(|_| "exit_timeout")?
             .map_err(|_| "exit_offline")?
@@ -153,7 +171,11 @@ impl ExitDesktop {
                 return Ok(serde_json::json!({"nodes":nodes,"next":page.next}));
             }
             ExitAction::Publish(password) => self.publish(password).await?,
-            ExitAction::Connect { gateway, password } => self.connect(gateway, password).await?,
+            ExitAction::Connect {
+                gateway,
+                password,
+                mode,
+            } => self.connect(gateway, password, mode).await?,
         }
         let status = self
             .active
@@ -168,8 +190,11 @@ impl ExitDesktop {
     }
 
     async fn publish(&mut self, password: Zeroizing<String>) -> Result<()> {
-        let (endpoint, network) = self.environment()?;
+        if !ExitForwarder::is_installed() {
+            return Err("exit_worker_missing");
+        }
         self.stop().await?;
+        let (endpoint, network) = self.environment()?;
         let control = self.control.exit_control().map_err(control_reason)?;
         control.publish(&password).await.map_err(control_reason)?;
         let (update, view) = watch::channel(Status {
@@ -192,44 +217,91 @@ impl ExitDesktop {
         Ok(())
     }
 
-    async fn connect(&mut self, gateway: String, password: Zeroizing<String>) -> Result<()> {
-        let (endpoint, network) = self.environment()?;
-        let proxy = StableExitProxy::bind()
-            .await
-            .map_err(|_| "exit_proxy_unavailable")?;
+    async fn connect(
+        &mut self,
+        gateway: String,
+        password: Zeroizing<String>,
+        mode: ExitMode,
+    ) -> Result<()> {
+        if mode == ExitMode::Proxy && !ExitForwarder::is_installed() {
+            return Err("exit_worker_missing");
+        }
         self.stop().await?;
-        let control = self.control.exit_control().map_err(control_reason)?;
+        let (mut endpoint, network) = self.environment()?;
+        let mut control = self.control.exit_control().map_err(control_reason)?;
+        let mut addresses = Vec::new();
+        if mode == ExitMode::Tun {
+            addresses = control.pin_addresses().await.map_err(control_reason)?;
+            addresses.push(pin_relay(&mut endpoint).await?);
+        }
         let grant = control
             .connect(&gateway, &password)
             .await
             .map_err(control_reason)?;
-        let selection = Selection::Client {
-            grant_id: grant.id().into(),
+        let local = match mode {
+            ExitMode::Proxy => StableExitProxy::bind()
+                .await
+                .map(ConsumerPort::Proxy)
+                .map_err(|_| "exit_proxy_unavailable"),
+            ExitMode::Tun => TunExit::open(&self.personal_prefix, &self.tun, &addresses)
+                .await
+                .map(ConsumerPort::Tun)
+                .map_err(|error| {
+                    tracing::warn!(?error, "could not configure the exit adapter");
+                    "exit_tun_unavailable"
+                }),
         };
+        let local = match local {
+            Ok(local) => local,
+            Err(reason) => {
+                let _ = control.revoke_grant(grant.id()).await;
+                return Err(reason);
+            }
+        };
+        let proxy_port = match &local {
+            ConsumerPort::Proxy(proxy) => Some(proxy.port()),
+            ConsumerPort::Tun(_) => None,
+        };
+        let (current_grant, grant_id) = watch::channel(grant.id().to_string());
         let (update, view) = watch::channel(Status {
             role: "consumer",
             phase: "connecting",
-            gateway: Some(gateway),
-            proxy_port: Some(proxy.port()),
+            gateway: Some(gateway.clone()),
+            proxy_port,
+            mode: Some(mode),
             ..Status::default()
         });
         let identity = self.identity.clone();
         let task = tokio::spawn(async move {
             let (target, listener) = watch::channel(None);
-            tokio::select! {
-                _ = run_consumer(control, identity, grant, endpoint, network, &update, target) => {}
-                result = proxy.run(listener) => {
-                    tracing::debug!(?result, "exit loopback proxy stopped");
-                    update.send_modify(|status| {
-                        status.phase = "proxy_unavailable";
-                        status.proxy_port = None;
-                        status.direct = false;
-                    });
-                }
+            let mut consumer = Consumer {
+                control,
+                identity,
+                endpoint,
+                network,
+                update,
+                target,
+                current_grant,
+                gateway,
+                password,
+            };
+            match local {
+                ConsumerPort::Tun(mut tun) => consumer.run(grant, Some(&mut tun)).await,
+                ConsumerPort::Proxy(proxy) => tokio::select! {
+                    _ = consumer.run(grant, None) => {},
+                    result = proxy.run(listener) => {
+                        tracing::debug!(?result, "exit loopback proxy stopped");
+                        consumer.update.send_modify(|status| {
+                            status.phase = "proxy_unavailable";
+                            status.proxy_port = None;
+                            status.direct = false;
+                        });
+                    }
+                },
             }
         });
         self.active = Some(Active {
-            selection,
+            selection: Selection::Client(grant_id),
             view,
             task,
         });
@@ -237,16 +309,20 @@ impl ExitDesktop {
     }
 
     async fn stop(&mut self) -> Result<()> {
-        let Some(active) = self.active.take() else {
+        let Some(mut active) = self.active.take() else {
             return Ok(());
         };
         active.task.abort();
+        let _ = (&mut active.task).await;
         let Ok(control) = self.control.exit_control() else {
             return Ok(());
         };
         let result = match &active.selection {
             Selection::Gateway => control.withdraw().await,
-            Selection::Client { grant_id } => control.revoke_grant(grant_id).await,
+            Selection::Client(grant) => {
+                let id = grant.borrow().clone();
+                control.revoke_grant(&id).await
+            }
         };
         match result {
             Ok(()) | Err(ExitControlError::Unavailable) => Ok(()),
@@ -255,9 +331,6 @@ impl ExitDesktop {
     }
 
     fn environment(&self) -> Result<(ExitRelayEndpoint, ForwardingNetwork)> {
-        if !ExitForwarder::is_installed() {
-            return Err("exit_worker_missing");
-        }
         let pick = |destination| -> Option<(String, PhysicalUplink)> {
             let route = p2pnet_netbind::resolve_route(destination)?;
             let name = route.interface_name?;
@@ -292,10 +365,8 @@ impl ExitDesktop {
             .filter_map(|(_, link)| p2pnet_netbind::connected_prefix(link.source))
             .collect();
         let network = ForwardingNetwork {
-            client_ipv4: Some(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))),
-            client_ipv6: Some(IpAddr::V6(Ipv6Addr::new(
-                0xfd42, 0x6567, 0x7265, 0x7373, 0, 0, 0, 2,
-            ))),
+            client_ipv4: Some(ADDRESS_V4.into()),
+            client_ipv6: Some(ADDRESS_V6.into()),
             ipv4_uplink: v4.as_ref().map(|(_, link)| link.clone()),
             ipv6_uplink: v6.as_ref().map(|(_, link)| link.clone()),
             lan,
@@ -303,6 +374,7 @@ impl ExitDesktop {
         };
         let endpoint = ExitRelayEndpoint {
             address: relay.endpoint.clone(),
+            tls_server_name: None,
             audience: relay.audience.clone(),
             physical_interface: interface.clone(),
             ca_certificate: self.relay_ca.clone(),
@@ -359,7 +431,7 @@ async fn run_gateway(
                     let (state,rx)=watch::channel(ExitPathState::default());
                     let (c,e,n,i)=(control.clone(),endpoint.clone(),network.clone(),identity.clone());
                     let job=jobs.spawn(async move {
-                        if let Err(error)=serve_exit_grant(&c,i,grant,&e,&n,&state).await {
+                        if let Err(error)=serve_exit_grant(&c,i,grant,&e,&n,&state,None).await {
                             tracing::debug!(?error,"exit consumer session stopped");
                         }
                     });
@@ -376,69 +448,29 @@ async fn run_gateway(
     }
 }
 
-async fn run_consumer(
-    control: ExitControl,
-    identity: NodeIdentity,
-    mut grant: ExitGrant,
-    endpoint: ExitRelayEndpoint,
-    network: ForwardingNetwork,
-    update: &watch::Sender<Status>,
-    target: watch::Sender<Option<u16>>,
-) {
-    loop {
-        let (state, mut view) = watch::channel(ExitPathState::default());
-        let result = {
-            let mut session = std::pin::pin!(serve_exit_grant(
-                &control,
-                identity.clone(),
-                grant.clone(),
-                &endpoint,
-                &network,
-                &state
-            ));
-            loop {
-                tokio::select! {
-                    result=&mut session=>break result,
-                    changed=view.changed()=> {
-                        if changed.is_err(){break Ok(());}
-                        let next=*view.borrow_and_update();
-                        let port = next.proxy_port.filter(|_| next.connected);
-                        target.send_if_modified(|current| {
-                            if *current == port { return false; }
-                            *current = port;
-                            true
-                        });
-                        update.send_modify(|status|{
-                            status.phase=if next.connected {"connected"}else{"connecting"};
-                            status.direct=next.direct;
-                        });
-                    }
-                }
-            }
-        };
-        if let Err(error) = result {
-            tracing::debug!(?error, "exit access path stopped");
-        }
-        target.send_replace(None);
-        update.send_modify(|status| {
-            status.phase = "reconnecting";
-            status.direct = false;
-        });
-        loop {
-            tokio::time::sleep(POLL).await;
-            match control.renew_grant(grant.id()).await {
-                Ok(current) => {
-                    grant = current;
-                    break;
-                }
-                Err(_) if grant.with_current(|| ()).is_some() => {}
-                Err(_) => {
-                    update.send_modify(|status| status.phase = "authorization_ended");
-                    return;
-                }
-            }
-        }
-    }
+async fn pin_relay(endpoint: &mut ExitRelayEndpoint) -> Result<SocketAddr> {
+    let parsed = reqwest::Url::parse(&endpoint.address).map_err(|_| "exit_relay_missing")?;
+    let host = parsed.host_str().ok_or("exit_relay_missing")?;
+    let port = parsed.port().ok_or("exit_relay_missing")?;
+    let addresses = desktop_exit_tun::resolve(host, port)
+        .await
+        .map_err(|_| "exit_relay_missing")?;
+    let (address, interface) = addresses
+        .into_iter()
+        .find_map(|address| {
+            let route = p2pnet_netbind::resolve_route(address.ip())?;
+            let name = route.interface_name?;
+            (!crate::netenv::is_virtual_capture_interface(&name, &[])).then_some((address, name))
+        })
+        .ok_or("exit_uplink_missing")?;
+    endpoint.tls_server_name = Some(
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned(),
+    );
+    endpoint.address = format!("tls://{address}");
+    endpoint.physical_interface = interface;
+    Ok(address)
 }
 
 fn control_reason(error: ExitControlError) -> &'static str {

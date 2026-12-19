@@ -17,7 +17,8 @@
 - 各平台发布任务产出安装包或归档，并写入包含文件名、源码 SHA、tag、平台、架构和 SHA-256 的元数据；汇总任务核验一致后生成 `RELEASE-MANIFEST.json` 并发布。
 - 全平台客户端发布保留 Windows、macOS、Linux 桌面与 CLI、Android、iOS 和 OpenWrt 的打包任务。客户端 manifest（schema 3）也包含 OpenWrt 24.10 IPK 与 25.12 APK 的全架构原生包。
 - Android 正式签名与凭据只在受保护的发布环境中生效。
-- `vX.Y.Z-preview.N` 由桌面预览工作流处理，构建 Windows 客户端、双架构 macOS DMG 和 Windows 服务端。所有预览安装包通过核验后，工作流才公开预览 Release。
+- `vX.Y.Z-preview.N` 由预览工作流处理，包含 Windows x64 客户端和服务端、双架构 macOS DMG、Linux x64 桌面客户端、Linux x64/arm64 CLI 和 Linux amd64/arm64 服务端。汇总任务核对每个归档的身份和摘要后公开预览 Release。
+- Linux 预览服务端归档的内嵌版本为 `server-vX.Y.Z-preview.N`。下载归档和同名 `.sha256` 后，通过 `install-server.sh --archive` 安装。
 
 ### 客户端更新签名
 

@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+env:
+  ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}
+  RELEASE_TAG: ${{ inputs.release-tag }}
+
 jobs:
   flutter-macos:
     if: inputs.platform == 'macos' || inputs.platform == 'all'
@@ -37,6 +41,12 @@ jobs:
             rust_target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Validate release artifact naming
+        shell: bash
+        run: |
+          [[ "$ARTIFACT_PREFIX" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          test "$RELEASE_TAG" = "$GITHUB_REF_NAME"
 
       - name: Set up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
@@ -138,7 +148,7 @@ jobs:
           lipo "$app/Contents/Resources/exit-forwarder" -verify_arch "${{ matrix.lipo_arch }}"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
-          dmg="dist-release/${{ inputs.artifact-prefix }}-macos-${{ matrix.arch }}.dmg"
+          dmg="dist-release/$ARTIFACT_PREFIX-macos-${{ matrix.arch }}.dmg"
           hdiutil create \
             -volname "lan2wlan" \
             -srcfolder "$work" \
@@ -151,9 +161,9 @@ jobs:
         shell: bash
         run: >
           python3 scripts/release/write_artifact_metadata.py
-          --artifact dist-release/${{ inputs.artifact-prefix }}-macos-${{ matrix.arch }}.dmg
+          --artifact "dist-release/$ARTIFACT_PREFIX-macos-${{ matrix.arch }}.dmg"
           --source-sha "$GITHUB_SHA"
-          --tag ${{ inputs.release-tag }}
+          --tag "$RELEASE_TAG"
           --platform macos
           --arch ${{ matrix.arch }}
           --identity client-stamped-daemon-verified
@@ -178,6 +188,12 @@ jobs:
             runner: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Validate release artifact naming
+        shell: bash
+        run: |
+          [[ "$ARTIFACT_PREFIX" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          test "$RELEASE_TAG" = "$GITHUB_REF_NAME"
 
       - uses: ./.github/actions/setup-flutter-unzip
 
@@ -308,16 +324,16 @@ jobs:
           Rename-Item -LiteralPath (Join-Path $sourceDir "p2wlan_flutter_client.exe") -NewName "lan2wlan.exe"
           $outputDir = (Resolve-Path "dist-release").Path
           & $iscc "/DSourceDir=$sourceDir" "/DOutputDir=$outputDir" "/DAppVersion=$version" `
-            "/DOutputName=${{ inputs.artifact-prefix }}-windows-$env:P2WLAN_ARCH-setup" 'apps/flutter_client/windows/setup.iss'
+            "/DOutputName=${env:ARTIFACT_PREFIX}-windows-$env:P2WLAN_ARCH-setup" 'apps/flutter_client/windows/setup.iss'
           if ($LASTEXITCODE -ne 0) { throw "The Windows installer build failed." }
 
       - name: Bind Windows artifact identity
         shell: bash
         run: >
           python3 scripts/release/write_artifact_metadata.py
-          --artifact dist-release/${{ inputs.artifact-prefix }}-windows-${{ matrix.arch }}-setup.exe
+          --artifact "dist-release/$ARTIFACT_PREFIX-windows-${{ matrix.arch }}-setup.exe"
           --source-sha "$GITHUB_SHA"
-          --tag ${{ inputs.release-tag }}
+          --tag "$RELEASE_TAG"
           --platform windows
           --arch ${{ matrix.arch }}
           --identity client-stamped-daemon-verified

@@ -25,7 +25,9 @@ WRITE_ALLOWLIST_REASONS = {
 }
 SCOPED_WRITE_ALLOWLIST = {
     (".github/workflows/build-server.yml", "job:image", "packages"):
-        "publish the server image bound to an immutable server-v* tag and source SHA"
+        "publish the server image bound to an immutable server-v* tag and source SHA",
+    (".github/workflows/lan2wlan-release.yml", "job:publish", "contents"):
+        "publish checked preview packages bound to the preview tag and source SHA",
 }
 PRODUCTION_SECRET_NAMES = {
     "P2WLAN_CLIENT_UPDATE_PRIVATE_KEY",

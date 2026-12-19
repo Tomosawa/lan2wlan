@@ -188,7 +188,9 @@ impl ExitControl {
             .no_proxy()
             .resolve_to_addrs(host, &addresses);
         #[cfg(target_os = "macos")]
-        let interface = addresses.iter().find(|address| !address.ip().is_loopback())
+        let interface = addresses
+            .iter()
+            .find(|address| !address.ip().is_loopback())
             .and_then(|address| p2pnet_netbind::resolve_route(address.ip()))
             .and_then(|route| route.interface_name)
             .filter(|name| !crate::netenv::is_virtual_capture_interface(name, &[]));

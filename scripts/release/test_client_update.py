@@ -181,11 +181,14 @@ class SignedUpdateTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         builders, publish = workflow.split("\n  publish:\n")
         desktop_path = ".github/workflows/desktop-release-build.yml"
+        linux_path = ".github/workflows/linux-client-bundles.yml"
         desktop_builders = (ROOT / desktop_path).read_text()
+        linux_builders = (ROOT / linux_path).read_text()
         self.assertEqual(builders.count(f"uses: ./{desktop_path}"), 2)
-        for platform_builders in (builders, desktop_builders):
+        self.assertEqual(builders.count(f"uses: ./{linux_path}"), 1)
+        for platform_builders, count in ((builders, 1), (desktop_builders, 2), (linux_builders, 1)):
             self.assertNotIn(PRIVATE_KEY, platform_builders)
-            self.assertEqual(platform_builders.count("vars." + PUBLIC_KEY), 2)
+            self.assertEqual(platform_builders.count("vars." + PUBLIC_KEY), count)
         self.assertIn("environment: client-update-signing", publish)
         self.assertLess(publish.index("secrets." + PRIVATE_KEY), publish.index("gh release create"))
 

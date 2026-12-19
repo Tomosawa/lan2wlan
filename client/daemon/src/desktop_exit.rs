@@ -50,12 +50,14 @@ pub(crate) async fn serve_exit_grant(
         (PacketPort::Tun(tun), None)
     } else if gateway {
         (
-            PacketPort::Worker(ExitForwarder::start(network, grant.clone()).await?),
+            PacketPort::Worker(Box::new(
+                ExitForwarder::start(network, grant.clone()).await?,
+            )),
             None,
         )
     } else {
         let (worker, port) = ExitForwarder::start_proxy(grant.clone()).await?;
-        (PacketPort::Worker(worker), Some(port))
+        (PacketPort::Worker(Box::new(worker)), Some(port))
     };
     let mut tunnel = ExitRelayTunnel::new(grant.clone(), identity)?;
     tunnel.attach_relay(control, endpoint).await?;
@@ -122,7 +124,7 @@ pub(crate) async fn serve_exit_grant(
 }
 
 enum PacketPort<'a> {
-    Worker(ExitForwarder),
+    Worker(Box<ExitForwarder>),
     Tun(&'a mut TunExit),
 }
 

@@ -302,6 +302,7 @@ jobs:
       release-tag: ${{ github.ref_name }}
 
   linux-clients:
+    name: Linux client release packages
     needs: quality-gate
     uses: ./.github/workflows/linux-client-bundles.yml
 

@@ -1,0 +1,71 @@
+[package]
+name = "p2wlan-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "P2WLAN client daemon"
+
+[lib]
+name = "p2pnet_daemon"
+
+[[bin]]
+name = "p2wlan-daemon"
+path = "src/main.rs"
+
+[dependencies]
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+p2pnet-tun = { path = "../tun", version = "1.0.5" }
+p2pnet-crypto = { path = "../crypto", version = "1.0.5" }
+p2pnet-wireguard = { path = "../wireguard", version = "1.0.5" }
+p2pnet-nat = { path = "../nat", version = "1.0.5" }
+p2pnet-netbind = { path = "../netbind", version = "1.0.5" }
+p2pnet-relay = { path = "../relay", version = "1.0.5" }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+libc = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+igd-next = { version = "0.17.1", default-features = false, features = ["aio_tokio"] }
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "__rustls-tls"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1.0.10"
+fs2 = "0.4"
+blake2 = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rcgen = "0.14"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+] }

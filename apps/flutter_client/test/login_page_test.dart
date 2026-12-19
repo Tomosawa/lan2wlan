@@ -1,0 +1,1519 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:p2wlan_flutter_client/app/app_strings.dart';
+import 'package:p2wlan_flutter_client/app/app_theme.dart';
+import 'package:p2wlan_flutter_client/app/app_tokens.dart';
+import 'package:p2wlan_flutter_client/core/api/control_api.dart';
+import 'package:p2wlan_flutter_client/core/api/diagnostics_api.dart';
+import 'package:p2wlan_flutter_client/core/capabilities/platform_capabilities.dart';
+import 'package:p2wlan_flutter_client/core/daemon/daemon_controller.dart';
+import 'package:p2wlan_flutter_client/core/models/diagnostics_models.dart';
+import 'package:p2wlan_flutter_client/core/security/secure_token_repository.dart';
+import 'package:p2wlan_flutter_client/core/state/settings_store.dart';
+import 'package:p2wlan_flutter_client/core/state/status_store.dart';
+import 'package:p2wlan_flutter_client/features/auth/login_page.dart';
+
+void main() {
+  testWidgets(
+    'login keeps account controls reachable in a narrow window at 200%',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final stores = (await tester.runAsync(_makeStores))!;
+      addTearDown(stores.dispose);
+      await _pumpLogin(
+        tester,
+        stores,
+        textScale: 2,
+        capabilities: PlatformCapabilities.fromPlatform('android'),
+      );
+      for (final key in [
+        'login-server',
+        'login-identifier',
+        'login-password',
+      ]) {
+        final finder = find.byKey(ValueKey(key));
+        await tester.ensureVisible(finder);
+        final field = tester.widget<TextField>(finder);
+        expect(field.autocorrect, isFalse);
+        expect(field.enableSuggestions, isFalse);
+        expect(tester.getTopLeft(finder).dx, greaterThanOrEqualTo(0));
+        expect(tester.getBottomRight(finder).dx, lessThanOrEqualTo(320));
+      }
+      final submit = find.text('Sign in');
+      await tester.ensureVisible(submit);
+      await tester.pumpAndSettle();
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(find.text('Server address required'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Login page uses dark surfaces in dark theme', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.lightTheme,
+        darkTheme: AppTheme.darkTheme,
+        themeMode: ThemeMode.dark,
+        home: AppStringsScope(
+          strings: AppStrings.fromCode(
+            stores.settingsStore.settings.languageCode,
+          ),
+          child: LoginPage(
+            settingsStore: stores.settingsStore,
+            statusStore: stores.statusStore,
+            onAuthenticated: () {},
+          ),
+        ),
+      ),
+    );
+
+    final decoratedColors = tester
+        .widgetList<DecoratedBox>(find.byType(DecoratedBox))
+        .map((box) => box.decoration)
+        .whereType<BoxDecoration>()
+        .map((decoration) => decoration.color)
+        .whereType<Color>();
+    final inputDecorations = tester
+        .widgetList<InputDecorator>(find.byType(InputDecorator))
+        .map((decorator) => decorator.decoration);
+
+    expect(decoratedColors, contains(AppTokens.colorDarkSurface));
+    expect(decoratedColors, isNot(contains(AppTokens.colorSurface)));
+    expect(inputDecorations, hasLength(3));
+    expect(
+      inputDecorations.map((decoration) => decoration.fillColor),
+      everyElement(AppTokens.colorDarkSurface),
+    );
+  });
+
+  testWidgets('first launch keeps the required server field visible', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+
+    await _pumpLogin(tester, stores);
+
+    expect(find.text('Email or username'), findsOneWidget);
+    expect(find.text('Password'), findsOneWidget);
+    expect(find.text('Sign in'), findsOneWidget);
+    expect(find.text("Don't have an account? Create one"), findsOneWidget);
+    expect(find.text('Advanced options'), findsNothing);
+    expect(find.text('Server address (required)'), findsOneWidget);
+    expect(find.text('Continue in manual / offline mode'), findsNothing);
+  });
+
+  testWidgets('sign in requires an explicitly configured control server', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi();
+
+    await _pumpLogin(tester, stores, controlApi: fake);
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+
+    expect(fake.authenticateCalls, 0);
+    expect(find.text('Server address required'), findsOneWidget);
+    expect(
+      find.textContaining('Enter a server address and sign in'),
+      findsWidgets,
+    );
+  });
+
+  testWidgets('saved custom server is indicated and used', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi();
+    await tester.runAsync(
+      () => stores.settingsStore.updateSettings(
+        stores.settingsStore.settings.copyWith(
+          controlServer: 'https://custom.example.com',
+        ),
+      ),
+    );
+
+    await _pumpLogin(tester, stores, controlApi: fake);
+
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('login-server')))
+          .controller!
+          .text,
+      'https://custom.example.com',
+    );
+
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await _waitFor(tester, () => fake.authenticateCalls == 1);
+
+    expect(fake.lastControlServer, 'https://custom.example.com');
+  });
+
+  testWidgets('register switch keeps email and uses newPassword hint', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+
+    await _pumpLogin(tester, stores);
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    final password = find.byKey(const ValueKey('login-password'));
+    await tester.enterText(password, 'existing-password');
+    await tester.tap(find.byTooltip('Show password'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(password).obscureText, isFalse);
+    await tester.tap(find.text("Don't have an account? Create one"));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Create account'), findsOneWidget);
+    expect(tester.widget<TextField>(password).controller!.text, isEmpty);
+    expect(tester.widget<TextField>(password).obscureText, isTrue);
+    expect(find.text('Already have an account? Sign in'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('login-password')))
+          .autofillHints,
+      contains(AutofillHints.newPassword),
+    );
+
+    await tester.tap(find.text('Already have an account? Sign in'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('login-identifier')))
+          .controller!
+          .text,
+      'a@example.com',
+    );
+  });
+
+  testWidgets('pending registration shows the receipt without signing in', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    const receipt = RegistrationPending(
+      'req-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    );
+    final api = _FakeControlApi(error: receipt);
+    addTearDown(api.close);
+    var authenticated = false;
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 640);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: api,
+      controlServer: 'https://control.example.test',
+      onAuthenticated: () => authenticated = true,
+      textScale: 1.5,
+    );
+    final switchMode = find.text("Don't have an account? Create one");
+    await tester.ensureVisible(switchMode);
+    await tester.pumpAndSettle();
+    await tester.tap(switchMode);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'new@example.test',
+    );
+    final password = find.byKey(const ValueKey('login-password'));
+    await tester.enterText(password, 'fixture-password');
+    final create = find.text('Create account');
+    await tester.ensureVisible(create);
+    await tester.pumpAndSettle();
+    await tester.tap(create);
+    await tester.pumpAndSettle();
+
+    expect(api.lastMode, AuthMode.register);
+    expect(find.text('Application submitted'), findsOneWidget);
+    expect(find.text(receipt.applicationId), findsOneWidget);
+    expect(find.text(receipt.approvalCode), findsOneWidget);
+    expect(stores.settingsStore.settings.authToken, isEmpty);
+    expect(authenticated, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(find.text('Sign in'), findsOneWidget);
+    expect(tester.widget<TextField>(password).controller!.text, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('password visibility toggles with tooltip', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+
+    await _pumpLogin(tester, stores);
+    final passwordField = find.byKey(const ValueKey('login-password'));
+    expect(tester.widget<TextField>(passwordField).obscureText, isTrue);
+
+    await tester.tap(find.byIcon(Icons.visibility_outlined));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(passwordField).obscureText, isFalse);
+    expect(find.byTooltip('Hide password'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.visibility_off_outlined));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(passwordField).obscureText, isTrue);
+    expect(find.byTooltip('Show password'), findsOneWidget);
+  });
+
+  testWidgets('desktop platforms get local-node subtitle copy', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+
+    await _pumpLogin(
+      tester,
+      stores,
+      capabilities: PlatformCapabilities.fromPlatform('macos'),
+    );
+
+    expect(
+      find.text('Sign in to connect this device to your P2WLAN network.'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('view and manage'), findsNothing);
+    expect(find.textContaining('TUN'), findsNothing);
+  });
+
+  testWidgets('iOS keeps the remote-management subtitle copy', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+
+    await _pumpLogin(
+      tester,
+      stores,
+      capabilities: PlatformCapabilities.fromPlatform('ios'),
+    );
+
+    expect(
+      find.text('Sign in to view and manage your P2WLAN network and devices.'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('TUN'), findsNothing);
+  });
+
+  testWidgets('English UI shows English text for Chinese API errors', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(error: const ControlApiException('邮箱或密码错误'));
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await _waitFor(tester, () => fake.authenticateCalls == 1);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sign in failed'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 10));
+    expect(find.text('Incorrect email or password.'), findsOneWidget);
+    expect(find.textContaining('邮箱'), findsNothing);
+  });
+
+  testWidgets('desktop credential rejection is inline and ready to correct', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final api = _FakeControlApi(
+      error: const ControlApiException(
+        'fixture rejection',
+        code: ControlApiErrorCode.authentication,
+      ),
+    );
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: api,
+      platform: TargetPlatform.macOS,
+      controlServer: 'https://control.example.com',
+    );
+    final password = find.byKey(const ValueKey('login-password'));
+    final signIn = find.text('Sign in');
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'demo@example.com',
+    );
+    await tester.enterText(password, 'wrong-pass');
+    await tester.tap(find.byTooltip('Show password'));
+    await tester.pumpAndSettle();
+    await tester.tap(signIn);
+    await tester.pumpAndSettle();
+    final message = find.text('Incorrect email or password.');
+    expect(
+      tester.getTopLeft(message).dy,
+      greaterThan(tester.getBottomLeft(password).dy),
+    );
+    expect(
+      tester.getBottomLeft(message).dy,
+      lessThan(tester.getTopLeft(signIn).dy),
+    );
+    final field = tester.widget<TextField>(password);
+    expect(field.obscureText, isTrue);
+    expect(field.focusNode!.hasFocus, isTrue);
+    expect(
+      field.controller!.selection,
+      const TextSelection(baseOffset: 0, extentOffset: 10),
+    );
+    await tester.enterText(password, 'new-password');
+    await tester.pumpAndSettle();
+    expect(message, findsNothing);
+  });
+
+  testWidgets('late rejection from a replaced login scope is ignored', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final api = _FakeControlApi(completer: Completer<AuthSession>());
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: api,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'demo@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'fixture-password',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pump();
+    await tester.runAsync(
+      () => stores.settingsStore.updateSettings(
+        stores.settingsStore.settings.copyWith(
+          controlServer: 'https://next.example.com',
+        ),
+      ),
+    );
+    api.completer!.completeError(
+      const ControlApiException(
+        'fixture error',
+        code: ControlApiErrorCode.authentication,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Incorrect email or password.'), findsNothing);
+    expect(find.text('Sign in'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('network failures map to reachability message', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(
+      error: const ControlApiException('无法连接控制服务器：无法连接'),
+    );
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await _waitFor(tester, () => fake.authenticateCalls == 1);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Cannot reach control server'), findsOneWidget);
+    expect(
+      find.text('Check your network or the self-hosted server address.'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('无法连接'), findsNothing);
+  });
+
+  testWidgets('unknown errors never surface raw exception text', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(error: Exception('Something broke'));
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await _waitFor(tester, () => fake.authenticateCalls == 1);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sign in failed. Please try again.'), findsOneWidget);
+    expect(find.textContaining('Something broke'), findsNothing);
+  });
+
+  testWidgets('client-side validation blocks empty email and short password', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi();
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    expect(find.text('Password must be at least 6 characters'), findsOneWidget);
+    expect(fake.authenticateCalls, 0);
+
+    await tester.enterText(find.byKey(const ValueKey('login-identifier')), '');
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    expect(find.text('Enter your email or username'), findsOneWidget);
+    expect(fake.authenticateCalls, 0);
+  });
+
+  testWidgets('Chinese UI shows Chinese auth error', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(error: const ControlApiException('邮箱或密码错误'));
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+      languageCode: 'zh-Hans',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('登录'));
+    await _waitFor(tester, () => fake.authenticateCalls == 1);
+    await tester.pumpAndSettle();
+
+    expect(find.text('邮箱或密码不正确。'), findsOneWidget);
+  });
+
+  testWidgets('successful sign in saves session without rendering the token', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    var authenticated = 0;
+    final fake = _FakeControlApi(
+      session: const AuthSession(
+        token: 'test-token',
+        controlServer: 'https://cs.example.com',
+        user: {'email': 'account@example.com', 'username': 'pyu'},
+      ),
+    );
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+      onAuthenticated: () {
+        authenticated += 1;
+      },
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await _waitFor(tester, () => authenticated == 1);
+    await tester.pumpAndSettle();
+
+    final settings = stores.settingsStore.settings;
+    expect(settings.authToken, 'test-token');
+    expect(settings.controlServer, 'https://cs.example.com');
+    expect(settings.accountEmail, 'account@example.com');
+    expect(settings.accountUsername, 'pyu');
+    expect(settings.toJson(), isNot(contains('manualMode')));
+    expect(authenticated, 1);
+    expect(find.textContaining('test-token'), findsNothing);
+  });
+
+  testWidgets('no offline action can authenticate an unconfigured client', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi();
+    var authenticated = 0;
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      onAuthenticated: () => authenticated += 1,
+    );
+    expect(find.text('Continue in manual / offline mode'), findsNothing);
+    expect(find.text('Advanced options'), findsNothing);
+    expect(find.byIcon(Icons.offline_bolt_outlined), findsNothing);
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    expect(find.text('Server address required'), findsOneWidget);
+    expect(fake.authenticateCalls, 0);
+    expect(authenticated, 0);
+    expect(stores.settingsStore.settings.authToken, isEmpty);
+  });
+
+  testWidgets('duplicate taps do not submit twice', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(completer: Completer<AuthSession>());
+    var authenticated = 0;
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+      onAuthenticated: () {
+        authenticated += 1;
+      },
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pump();
+
+    final button = tester.widget<FilledButton>(
+      find.ancestor(
+        of: find.text('Signing in...'),
+        matching: find.byType(FilledButton),
+      ),
+    );
+    expect(button.onPressed, isNull);
+    await tester.tap(find.byType(FilledButton), warnIfMissed: false);
+    await tester.pump();
+    expect(fake.authenticateCalls, 1);
+
+    fake.completer!.complete(
+      const AuthSession(
+        token: 'test-token',
+        controlServer: 'https://control.example.com',
+      ),
+    );
+    await _waitFor(tester, () => authenticated == 1);
+    await tester.pump();
+    expect(fake.authenticateCalls, 1);
+  });
+
+  testWidgets('login error keeps the submit button in the same vertical slot', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(
+      error: const ControlApiException('请求过于频繁，请稍后再试'),
+    );
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'pyu',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    final before = tester.getTopLeft(find.byType(FilledButton)).dy;
+    await tester.tap(find.text('Sign in'));
+    await _waitFor(tester, () => fake.authenticateCalls == 1);
+    await tester.pumpAndSettle();
+
+    final after = tester.getTopLeft(find.byType(FilledButton)).dy;
+    expect(after, before);
+    expect(
+      find.text('Too many attempts. Please try again later.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('disposing the page mid-submit does not throw', (tester) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(completer: Completer<AuthSession>());
+
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'a@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pump();
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    fake.completer!.complete(
+      const AuthSession(
+        token: 'test-token',
+        controlServer: 'https://control.example.com',
+      ),
+    );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('invalid custom control server is rejected before authenticate', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi();
+
+    await _pumpLogin(tester, stores, controlApi: fake);
+    await _enterInvalidServerAndSubmit(tester, 'abc.com');
+    expect(find.text('Invalid control server address'), findsOneWidget);
+    expect(
+      find.text(
+        'Enter a complete HTTP or HTTPS URL, for example https://example.com',
+      ),
+      findsOneWidget,
+    );
+    expect(fake.authenticateCalls, 0);
+
+    await _enterInvalidServerAndSubmit(tester, 'ftp://example.com');
+    expect(find.text('Invalid control server address'), findsOneWidget);
+    expect(fake.authenticateCalls, 0);
+  });
+
+  testWidgets(
+    'login persistence failure stays on the configured sign-in page',
+    (tester) async {
+      final tempDir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('p2wlan_login_test_'),
+      );
+      addTearDown(() {
+        tempDir?.deleteSync(recursive: true);
+      });
+      final settingsStore = SettingsStore(
+        settingsFile: File('${tempDir!.path}/settings.json'),
+        tokenRepository: _ThrowingTokenRepository(),
+      );
+      await tester.runAsync(settingsStore.load);
+      final diagnosticsApi = _OfflineDiagnosticsApi();
+      final statusStore = StatusStore(
+        settingsStore: settingsStore,
+        diagnosticsApi: diagnosticsApi,
+        daemonController: _FakeDaemonController(diagnosticsApi),
+      );
+      addTearDown(() {
+        statusStore.dispose();
+        settingsStore.dispose();
+      });
+      var authenticated = 0;
+
+      await _pumpLogin(
+        tester,
+        _Stores(tempDir, settingsStore, statusStore),
+        controlServer: 'https://control.example.com',
+        controlApi: _FakeControlApi(),
+        onAuthenticated: () {
+          authenticated += 1;
+        },
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('login-identifier')),
+        'a@example.com',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('login-password')),
+        'secret123',
+      );
+      await tester.tap(find.text('Sign in'));
+      await _waitFor(
+        tester,
+        () => find
+            .text('Sign in failed. Please try again.')
+            .evaluate()
+            .isNotEmpty,
+      );
+      expect(authenticated, 0);
+      expect(find.textContaining('token write failed'), findsNothing);
+      expect(find.text('Continue in manual / offline mode'), findsNothing);
+      expect(find.byKey(const ValueKey('login-server')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('account Next focuses password and password Done submits once', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi();
+    var authenticated = false;
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+      onAuthenticated: () => authenticated = true,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'account',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.next);
+    await tester.pump();
+    final password = tester.widget<TextField>(
+      find.byKey(const ValueKey('login-password')),
+    );
+    expect(password.focusNode!.hasFocus, isTrue);
+    expect(fake.authenticateCalls, 0);
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await _waitFor(tester, () => authenticated);
+    await tester.pumpAndSettle();
+    expect(fake.lastEmail, 'account');
+  });
+
+  testWidgets('validation stays beside the field and focuses the first error', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    await _pumpLogin(
+      tester,
+      stores,
+      controlServer: 'https://control.example.com',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    final identifier = tester.widget<TextField>(
+      find.byKey(const ValueKey('login-identifier')),
+    );
+    expect(identifier.decoration!.errorText, 'Enter your email or username');
+    expect(identifier.focusNode!.hasFocus, isTrue);
+    await tester.pump(const Duration(seconds: 10));
+    expect(find.text('Enter your email or username'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'account',
+    );
+    await tester.pump();
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('login-identifier')))
+          .decoration!
+          .errorText,
+      isNull,
+    );
+  });
+
+  testWidgets(
+    'small-screen sign-in failure scrolls into view with large text',
+    (tester) async {
+      final stores = (await tester.runAsync(_makeStores))!;
+      addTearDown(stores.dispose);
+      await tester.binding.setSurfaceSize(const Size(320, 568));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final api = _FakeControlApi(
+        error: const ControlApiException('无法连接控制服务器：无法连接'),
+      );
+      await _pumpLogin(
+        tester,
+        stores,
+        controlApi: api,
+        controlServer: 'https://control.example.com',
+        textScale: 1.5,
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('login-identifier')),
+        'demo@example.com',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('login-password')),
+        'example-password',
+      );
+      final submit = find.text('Sign in');
+      await tester.ensureVisible(submit);
+      await tester.pumpAndSettle();
+      await tester.tap(submit);
+      await _waitFor(
+        tester,
+        () => find.text('Cannot reach control server').evaluate().isNotEmpty,
+      );
+      await tester.pumpAndSettle();
+      final message = find.text(
+        'Check your network or the self-hosted server address.',
+      );
+      expect(tester.getBottomLeft(message).dy, lessThanOrEqualTo(568));
+      expect(
+        tester.getTopLeft(find.text('Cannot reach control server')).dy,
+        greaterThanOrEqualTo(0),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('reauthentication prefills the known identity and can cancel', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    await tester.runAsync(
+      () => stores.settingsStore.updateSettings(
+        stores.settingsStore.settings.copyWith(
+          accountUsername: 'saved-account',
+          accountEmail: 'saved@example.com',
+        ),
+      ),
+    );
+    var cancellations = 0;
+    await _pumpLogin(
+      tester,
+      stores,
+      isReauthentication: true,
+      onCancel: () => cancellations++,
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('login-identifier')))
+          .controller!
+          .text,
+      'saved-account',
+    );
+    expect(find.text("Don't have an account? Create one"), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('login-cancel')));
+    expect(cancellations, 1);
+  });
+
+  testWidgets('switching accounts does not reuse the previous username', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    await tester.runAsync(
+      () => stores.settingsStore.updateSettings(
+        stores.settingsStore.settings.copyWith(
+          accountEmail: 'previous@example.com',
+          accountUsername: 'previous-account',
+        ),
+      ),
+    );
+    var authenticated = false;
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: _FakeControlApi(),
+      controlServer: 'https://control.example.com',
+      onAuthenticated: () => authenticated = true,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'next@example.com',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await _waitFor(tester, () => authenticated);
+    expect(stores.settingsStore.settings.accountEmail, 'next@example.com');
+    expect(stores.settingsStore.settings.accountUsername, isEmpty);
+  });
+
+  testWidgets('reauthentication disables cancellation while submitting', (
+    tester,
+  ) async {
+    final stores = (await tester.runAsync(_makeStores))!;
+    addTearDown(stores.dispose);
+    final fake = _FakeControlApi(completer: Completer<AuthSession>());
+    await _pumpLogin(
+      tester,
+      stores,
+      controlApi: fake,
+      controlServer: 'https://control.example.com',
+      isReauthentication: true,
+      onCancel: () {},
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-identifier')),
+      'account',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('login-password')),
+      'secret123',
+    );
+    await tester.tap(find.text('Sign in'));
+    await tester.pump();
+    expect(
+      tester
+          .widget<TextButton>(find.byKey(const ValueKey('login-cancel')))
+          .onPressed,
+      isNull,
+    );
+    expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    fake.completer!.complete(
+      const AuthSession(
+        token: 'late-token',
+        controlServer: 'https://control.example.com',
+      ),
+    );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump();
+    expect(stores.settingsStore.settings.authToken, isEmpty);
+  });
+
+  for (final language in ['en', 'zh-Hans']) {
+    testWidgets(
+      'credential recovery failure explains sign in again in $language',
+      (tester) async {
+        final stores = (await tester.runAsync(_makeStores))!;
+        addTearDown(stores.dispose);
+        final fake = _FakeControlApi(
+          error: SettingsCredentialRestoreException(
+            StateError('private save detail'),
+            StateError('private restore detail'),
+          ),
+        );
+        await _pumpLogin(
+          tester,
+          stores,
+          controlApi: fake,
+          controlServer: 'https://control.example.com',
+          languageCode: language,
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('login-identifier')),
+          'demo@example.com',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('login-password')),
+          'demo-password',
+        );
+        final submit = find.text(AppStrings.fromCode(language).signIn);
+        await tester.ensureVisible(submit);
+        await tester.tap(submit);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            language == 'en'
+                ? 'Settings could not be saved and your sign-in credential could not be restored. Sign in again before reconnecting.'
+                : '配置保存失败，登录凭据未能恢复，请重新登录后再连接。',
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('private restore detail'), findsNothing);
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const ValueKey('login-identifier')))
+              .controller!
+              .text,
+          'demo@example.com',
+        );
+      },
+    );
+  }
+
+  for (final size in const [Size(390, 844), Size(700, 1000), Size(1280, 900)]) {
+    testWidgets('layout fits ${size.width.toInt()}x${size.height.toInt()}', (
+      tester,
+    ) async {
+      final stores = (await tester.runAsync(_makeStores))!;
+      addTearDown(stores.dispose);
+
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await _pumpLogin(
+        tester,
+        stores,
+        capabilities: PlatformCapabilities.fromPlatform('macos'),
+      );
+      expect(tester.takeException(), isNull);
+
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+    'layout fits 360x640 dark with 1.5x text scale and error banner',
+    (tester) async {
+      final stores = (await tester.runAsync(_makeStores))!;
+      addTearDown(stores.dispose);
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.darkTheme,
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 640),
+              textScaler: TextScaler.linear(1.5),
+            ),
+            child: AppStringsScope(
+              strings: AppStrings.fromCode('en'),
+              child: LoginPage(
+                settingsStore: stores.settingsStore,
+                statusStore: stores.statusStore,
+                capabilities: PlatformCapabilities.fromPlatform('macos'),
+                controlApi: _FakeControlApi(),
+                onAuthenticated: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Sign in'));
+      await tester.pumpAndSettle();
+      expect(find.text('Server address required'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'header language selector switches all supported locales and re-localizes errors',
+    (tester) async {
+      final stores = (await tester.runAsync(_makeStores))!;
+      addTearDown(stores.dispose);
+      final api = _FakeControlApi(
+        error: const ControlApiException('无法连接控制服务器：无法连接'),
+      );
+      await _pumpLogin(
+        tester,
+        stores,
+        controlApi: api,
+        controlServer: 'https://control.example.com',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('login-identifier')),
+        'demo@example.com',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('login-password')),
+        'example-password',
+      );
+      await tester.tap(find.text(AppStrings.fromCode('en').signIn));
+      await _waitFor(
+        tester,
+        () => find
+            .text(AppStrings.fromCode('en').loginErrorNetworkTitle)
+            .evaluate()
+            .isNotEmpty,
+      );
+      await tester.pumpAndSettle();
+
+      var currentCode = 'en';
+      for (final target in const [
+        AppLanguage.japanese,
+        AppLanguage.korean,
+        AppLanguage.traditionalChinese,
+        AppLanguage.simplifiedChinese,
+      ]) {
+        await tester.tap(find.byKey(const ValueKey('login-language-select')));
+        await tester.pumpAndSettle();
+        final optionLabel = AppStrings.fromCode(currentCode)
+            .languageLabel(target.code);
+        await tester.tap(find.text(optionLabel).last);
+        await tester.pumpAndSettle();
+
+        currentCode = target.code;
+        final localized = AppStrings(target);
+        await _waitFor(
+          tester,
+          () => stores.settingsStore.settings.languageCode == target.code,
+        );
+        expect(find.text(localized.signIn), findsOneWidget);
+        expect(find.text(localized.loginErrorNetworkTitle), findsOneWidget);
+        expect(find.text(localized.loginErrorNetworkBody), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets(
+    'header theme toggle switches surfaces between light and dark modes',
+    (tester) async {
+      final stores = (await tester.runAsync(_makeStores))!;
+      addTearDown(stores.dispose);
+      await _pumpLogin(tester, stores);
+
+      Iterable<Color> boxColors() => tester
+          .widgetList<DecoratedBox>(find.byType(DecoratedBox))
+          .map((box) => box.decoration)
+          .whereType<BoxDecoration>()
+          .map((decoration) => decoration.color)
+          .whereType<Color>();
+
+      expect(boxColors(), contains(AppTokens.colorSurface));
+      expect(boxColors(), isNot(contains(AppTokens.colorDarkSurface)));
+
+      await tester.tap(find.byKey(const ValueKey('login-theme-toggle')));
+      await _waitFor(
+        tester,
+        () => stores.settingsStore.settings.themeMode == AppThemeMode.dark.code,
+      );
+      await tester.pumpAndSettle();
+      expect(boxColors(), contains(AppTokens.colorDarkSurface));
+
+      await tester.tap(find.byKey(const ValueKey('login-theme-toggle')));
+      await _waitFor(
+        tester,
+        () =>
+            stores.settingsStore.settings.themeMode == AppThemeMode.light.code,
+      );
+      await tester.pumpAndSettle();
+      expect(boxColors(), contains(AppTokens.colorSurface));
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+Future<void> _pumpLogin(
+  WidgetTester tester,
+  _Stores stores, {
+  PlatformCapabilities? capabilities,
+  ControlApi? controlApi,
+  String? controlServer,
+  String languageCode = 'en',
+  VoidCallback? onAuthenticated,
+  VoidCallback? onCancel,
+  bool isReauthentication = false,
+  double textScale = 1,
+  TargetPlatform? platform,
+}) async {
+  if (controlServer != null) {
+    await tester.runAsync(
+      () => stores.settingsStore.updateSettings(
+        stores.settingsStore.settings.copyWith(controlServer: controlServer),
+      ),
+    );
+  }
+  await tester.pumpWidget(
+    MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context)
+            .copyWith(textScaler: TextScaler.linear(textScale)),
+        child: child!,
+      ),
+      theme: AppTheme.lightTheme.copyWith(platform: platform),
+      darkTheme: AppTheme.darkTheme,
+      themeMode: ThemeMode.light,
+      home: AppStringsScope(
+        strings: AppStrings.fromCode(languageCode),
+        child: LoginPage(
+          settingsStore: stores.settingsStore,
+          statusStore: stores.statusStore,
+          capabilities: capabilities,
+          controlApi: controlApi,
+          onAuthenticated: onAuthenticated ?? () {},
+          onCancel: onCancel,
+          isReauthentication: isReauthentication,
+        ),
+      ),
+    ),
+  );
+}
+
+Future<void> _enterInvalidServerAndSubmit(
+  WidgetTester tester,
+  String server,
+) async {
+  final serverField = find.byKey(const ValueKey('login-server'));
+  await tester.ensureVisible(serverField);
+  await tester.pump();
+  await tester.enterText(serverField, server);
+  await tester.enterText(
+    find.byKey(const ValueKey('login-identifier')),
+    'a@example.com',
+  );
+  await tester.enterText(
+    find.byKey(const ValueKey('login-password')),
+    'secret123',
+  );
+  final signIn = find.text('Sign in');
+  await tester.ensureVisible(signIn);
+  await tester.pumpAndSettle();
+  await tester.tap(signIn);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _waitFor(WidgetTester tester, bool Function() condition) async {
+  for (var i = 0; i < 100; i++) {
+    if (condition()) return;
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+  fail('Condition not met after polling.');
+}
+
+class _FakeControlApi extends ControlApi {
+  _FakeControlApi({this.session, this.error, this.completer});
+
+  final AuthSession? session;
+  final Object? error;
+  final Completer<AuthSession>? completer;
+
+  int authenticateCalls = 0;
+  AuthMode? lastMode;
+  String? lastControlServer;
+  String? lastEmail;
+  String? lastPassword;
+
+  @override
+  Future<AuthSession> authenticate({
+    required AuthMode mode,
+    required String controlServer,
+    required String email,
+    required String password,
+  }) async {
+    authenticateCalls += 1;
+    lastMode = mode;
+    lastControlServer = controlServer;
+    lastEmail = email;
+    lastPassword = password;
+    if (completer != null) return completer!.future;
+    if (error != null) throw error!;
+    return session ?? AuthSession(token: 'token', controlServer: controlServer);
+  }
+}
+
+class _ThrowingTokenRepository implements SecureTokenRepository {
+  @override
+  Future<String?> read() async => null;
+
+  @override
+  Future<void> write(String token) async {
+    if (token.trim().isNotEmpty) {
+      throw const SecureTokenStorageException('token write failed');
+    }
+  }
+
+  @override
+  Future<void> clear() async {}
+}
+
+class _FakeDaemonController extends DaemonController {
+  _FakeDaemonController(DiagnosticsApi api) : super(diagnosticsApi: api);
+
+  @override
+  Future<DaemonCommandResult> start(
+    AppSettings settings, {
+    int? vpnSettingsRevision,
+  }) async {
+    return const DaemonCommandResult(ok: true, message: 'fake start');
+  }
+
+  @override
+  Future<DaemonCommandResult> stop(String diagnosticsUrl) async {
+    return const DaemonCommandResult(
+      ok: true,
+      message: 'fake stop',
+      graceful: true,
+    );
+  }
+}
+
+Future<_Stores> _makeStores() async {
+  final tempDir = await Directory.systemTemp.createTemp('p2wlan_login_test_');
+  final settingsStore = SettingsStore(
+    settingsFile: File('${tempDir.path}/settings.json'),
+    tokenRepository: InMemorySecureTokenRepository(),
+  );
+  await settingsStore.load();
+  final api = _OfflineDiagnosticsApi();
+  final statusStore = StatusStore(
+    settingsStore: settingsStore,
+    diagnosticsApi: api,
+    daemonController: _FakeDaemonController(api),
+  );
+  return _Stores(tempDir, settingsStore, statusStore);
+}
+
+class _Stores {
+  const _Stores(this.tempDir, this.settingsStore, this.statusStore);
+
+  final Directory tempDir;
+  final SettingsStore settingsStore;
+  final StatusStore statusStore;
+
+  void dispose() {
+    statusStore.dispose();
+    settingsStore.dispose();
+    if (tempDir.existsSync()) {
+      tempDir.deleteSync(recursive: true);
+    }
+  }
+}
+
+class _OfflineDiagnosticsApi implements DiagnosticsApi {
+  @override
+  void cancelSpeedTest() {}
+
+  @override
+  DiagnosticsApiException? healthFailureFor(String diagnosticsUrl) => null;
+
+  @override
+  Future<bool> fetchHealth(String diagnosticsUrl) async => false;
+
+  @override
+  Future<DiagnosticsSnapshot> fetchStatus(String diagnosticsUrl) {
+    throw const DiagnosticsApiException('offline');
+  }
+
+  @override
+  Future<bool> requestShutdown(String diagnosticsUrl) async => false;
+
+  @override
+  Future<SpeedTestResult> runSpeedTest(
+    String diagnosticsUrl, {
+    required String peerVirtualIp,
+    Duration duration = const Duration(seconds: 10),
+  }) {
+    throw const DiagnosticsApiException('offline');
+  }
+
+  @override
+  Future<EventsResponse> fetchEvents(
+    String diagnosticsUrl, {
+    int since = 0,
+    int? processId,
+    Duration timeout = const Duration(seconds: 30),
+  }) => throw const DiagnosticsApiException('offline');
+
+  @override
+  Future<PeersPageResponse> fetchPeers(
+    String diagnosticsUrl, {
+    String? cursor,
+    int limit = 100,
+  }) => throw const DiagnosticsApiException('offline');
+
+  @override
+  Future<String> fetchLogTail(
+    String diagnosticsUrl, {
+    int lines = 120,
+    int maxBytes = 262144,
+  }) => throw const DiagnosticsApiException('offline');
+
+  @override
+  Future<RoutesResponse> verifyRoutes(String diagnosticsUrl) =>
+      throw const DiagnosticsApiException('offline');
+
+  @override
+  Future<RouteRepairResponse> repairRoutes(String diagnosticsUrl) =>
+      throw const DiagnosticsApiException('offline');
+
+  @override
+  void close() {}
+}

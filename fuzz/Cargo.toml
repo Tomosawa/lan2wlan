@@ -1,0 +1,22 @@
+[package]
+name = "p2wlan-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+p2pnet-nat = { path = "../client/nat", version = "1.0.5" }
+
+[[bin]]
+name = "pnch_parser"
+path = "fuzz_targets/pnch_parser.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

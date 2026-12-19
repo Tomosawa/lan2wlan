@@ -1,0 +1,305 @@
+name: Build desktop release packages
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        default: all
+      artifact-prefix:
+        type: string
+        required: true
+      release-tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  flutter-macos:
+    if: inputs.platform == 'macos' || inputs.platform == 'all'
+    name: Flutter macOS ${{ matrix.arch }} DMG
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            lipo_arch: arm64
+            go_arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            runner: macos-15-intel
+            lipo_arch: x86_64
+            go_arch: amd64
+            rust_target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Enable macOS desktop
+        working-directory: apps/flutter_client
+        run: flutter config --enable-macos-desktop
+
+      - name: Flutter pub get
+        working-directory: apps/flutter_client
+        run: flutter pub get
+
+      - name: Restore SDK-migrated files (pre-build)
+        run: bash scripts/release/hermetic_build.sh restore
+
+      - name: Build macOS release app
+        working-directory: apps/flutter_client
+        env:
+          P2WLAN_CLIENT_UPDATE_PUBLIC_KEY: ${{ vars.P2WLAN_CLIENT_UPDATE_PUBLIC_KEY }}
+        run: >
+          bash ../../scripts/release/build_flutter_client.sh macos
+          --release
+          --split-debug-info build/symbols/macos
+
+      - name: Restore SDK-migrated files (pre-daemon-build)
+        run: bash scripts/release/hermetic_build.sh restore --macos
+
+      - name: Build macOS daemon for ${{ matrix.arch }}
+        run: cargo build -p p2wlan-daemon --release --target ${{ matrix.rust_target }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: client/exit-forwarder/go.mod
+          cache-dependency-path: client/exit-forwarder/go.sum
+
+      - name: Build macOS exit worker for ${{ matrix.arch }}
+        working-directory: client/exit-forwarder
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.go_arch }}
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o "$RUNNER_TEMP/exit-forwarder" ./cmd/exit-forwarder
+
+      - name: Restore SDK-migrated files
+        run: bash scripts/release/hermetic_build.sh restore --macos
+
+      - name: Diagnose checkout dirt
+        run: git status --porcelain=v1 --untracked-files=all
+
+      - name: Create architecture-specific DMG
+        run: |
+          set -euo pipefail
+          src="apps/flutter_client/build/macos/Build/Products/Release/lan2wlan.app"
+          work="$RUNNER_TEMP/p2wlan-macos-${{ matrix.arch }}"
+          app="$work/lan2wlan.app"
+          mkdir -p dist-release
+          rm -rf "$work"
+          mkdir -p "$work"
+          ditto "$src" "$app"
+          ln -s /Applications "$work/Applications"
+          install -m 0755 \
+            "target/${{ matrix.rust_target }}/release/p2wlan-daemon" \
+            "$app/Contents/Resources/p2wlan-daemon"
+          install -m 0755 "$RUNNER_TEMP/exit-forwarder" "$app/Contents/Resources/exit-forwarder"
+          install -m 0644 LICENSE "$app/Contents/Resources/LICENSE"
+          for binary in \
+            "$app/Contents/MacOS/lan2wlan" \
+            "$app/Contents/Frameworks/App.framework/Versions/A/App" \
+            "$app/Contents/Frameworks/FlutterMacOS.framework/Versions/A/FlutterMacOS"; do
+            if [[ "$(lipo -archs "$binary")" != "${{ matrix.lipo_arch }}" ]]; then
+              lipo "$binary" -thin "${{ matrix.lipo_arch }}" -output "$binary.thin"
+              mv "$binary.thin" "$binary"
+            fi
+          done
+          python3 scripts/release/verify_release_identity.py \
+            --release \
+            --daemon "$app/Contents/Resources/p2wlan-daemon" \
+            --app-info "$app/Contents/Info.plist" \
+            --expected-commit "$GITHUB_SHA"
+          lipo "$app/Contents/Resources/exit-forwarder" -verify_arch "${{ matrix.lipo_arch }}"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          dmg="dist-release/${{ inputs.artifact-prefix }}-macos-${{ matrix.arch }}.dmg"
+          hdiutil create \
+            -volname "lan2wlan" \
+            -srcfolder "$work" \
+            -ov \
+            -format UDZO \
+            "$dmg"
+          hdiutil verify "$dmg"
+
+      - name: Bind macOS artifact identity
+        shell: bash
+        run: >
+          python3 scripts/release/write_artifact_metadata.py
+          --artifact dist-release/${{ inputs.artifact-prefix }}-macos-${{ matrix.arch }}.dmg
+          --source-sha "$GITHUB_SHA"
+          --tag ${{ inputs.release-tag }}
+          --platform macos
+          --arch ${{ matrix.arch }}
+          --identity client-stamped-daemon-verified
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact-prefix }}-macos-${{ matrix.arch }}
+          path: |
+            dist-release/${{ inputs.artifact-prefix }}-macos-${{ matrix.arch }}.dmg
+            dist-release/${{ inputs.artifact-prefix }}-macos-${{ matrix.arch }}.dmg.metadata.json
+
+  flutter-windows:
+    if: inputs.platform == 'windows' || inputs.platform == 'all'
+    name: Flutter Windows ${{ matrix.arch }} Installer
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: ./.github/actions/setup-flutter-unzip
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+
+      - name: Enable Windows desktop
+        working-directory: apps/flutter_client
+        run: flutter config --enable-windows-desktop
+
+      - name: Flutter pub get
+        working-directory: apps/flutter_client
+        run: flutter pub get
+
+      - name: Restore SDK-migrated files (pre-build)
+        run: bash scripts/release/hermetic_build.sh restore
+
+      - name: Build Windows daemon and CLI
+        run: cargo build -p p2wlan-daemon -p p2wlan-cli --release
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: client/exit-forwarder/go.mod
+          cache-dependency-path: client/exit-forwarder/go.sum
+
+      - name: Build Windows exit worker
+        working-directory: client/exit-forwarder
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o ../../target/release/exit-forwarder.exe ./cmd/exit-forwarder
+
+      - name: Build Windows release bundle
+        working-directory: apps/flutter_client
+        env:
+          P2WLAN_CLIENT_UPDATE_PUBLIC_KEY: ${{ vars.P2WLAN_CLIENT_UPDATE_PUBLIC_KEY }}
+        run: >
+          bash ../../scripts/release/build_flutter_client.sh windows
+          --release
+          --split-debug-info build/symbols/windows-${{ matrix.arch }}
+
+      - name: Run Windows startup integration tests
+        working-directory: apps/flutter_client
+        env:
+          P2WLAN_DAEMON_BIN: ${{ github.workspace }}/target/release/p2wlan-daemon.exe
+        run: >
+          flutter test
+          test/windows_caption_frame_test.dart
+          test/windows_binary_probe_integration_test.dart
+          test/windows_tray_event_contract_test.dart
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Restore SDK-migrated files
+        run: bash scripts/release/hermetic_build.sh restore
+
+      - name: Diagnose checkout dirt
+        run: git status --porcelain=v1 --untracked-files=all
+
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          P2WLAN_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
+          $releaseDir = Get-ChildItem -Path "apps\flutter_client\build\windows" -Directory -Recurse |
+            Where-Object { $_.FullName -match "\\runner\\Release$" } |
+            Select-Object -First 1
+          if (-not $releaseDir) {
+            throw "Windows Flutter release directory was not found."
+          }
+          $versionLine = Select-String -Path "apps\flutter_client\pubspec.yaml" -Pattern "^version:\s*(.+)$"
+          $version = $versionLine.Matches[0].Groups[1].Value.Split("+")[0]
+          $isccCandidates = @()
+          $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+          foreach ($base in @($programFilesX86, $env:ProgramFiles)) {
+            if ($base) {
+              $isccCandidates += (Join-Path $base "Inno Setup 6\ISCC.exe")
+            }
+          }
+          if ($env:ChocolateyInstall) {
+            $isccCandidates += (Join-Path $env:ChocolateyInstall "lib\innosetup\tools\ISCC.exe")
+          }
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            throw "ISCC.exe was not found after installing Inno Setup."
+          }
+          $sourceDir = $releaseDir.FullName
+          Copy-Item "target\release\p2wlan-daemon.exe" (Join-Path $sourceDir "p2wlan-daemon.exe") -Force
+          Copy-Item "target\release\p2wlan.exe" (Join-Path $sourceDir "p2wlan.exe") -Force
+          Copy-Item "target\release\exit-forwarder.exe" (Join-Path $sourceDir "exit-forwarder.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $sourceDir "LICENSE") -Force
+          Copy-Item "scripts\windows\enable-wol.ps1" (Join-Path $sourceDir "enable-wol.ps1") -Force
+          & "apps\flutter_client\scripts\fetch_wintun.ps1" -DestinationDirectory $sourceDir -Architecture amd64
+          & "apps\flutter_client\scripts\bundle_msvc_runtime.ps1" -DestinationDirectory $sourceDir
+          foreach ($requiredFile in @("p2wlan_flutter_client.exe", "p2wlan-daemon.exe", "p2wlan.exe", "exit-forwarder.exe", "enable-wol.ps1", "wintun.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            if (-not (Test-Path (Join-Path $sourceDir $requiredFile))) {
+              throw "Windows release bundle is missing $requiredFile"
+            }
+          }
+          python3 scripts/release/verify_release_identity.py --release --daemon (Join-Path $sourceDir "p2wlan-daemon.exe") --expected-commit $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "The Windows daemon identity could not be verified." }
+          Rename-Item -LiteralPath (Join-Path $sourceDir "p2wlan_flutter_client.exe") -NewName "lan2wlan.exe"
+          $outputDir = (Resolve-Path "dist-release").Path
+          & $iscc "/DSourceDir=$sourceDir" "/DOutputDir=$outputDir" "/DAppVersion=$version" `
+            "/DOutputName=${{ inputs.artifact-prefix }}-windows-$env:P2WLAN_ARCH-setup" 'apps/flutter_client/windows/setup.iss'
+          if ($LASTEXITCODE -ne 0) { throw "The Windows installer build failed." }
+
+      - name: Bind Windows artifact identity
+        shell: bash
+        run: >
+          python3 scripts/release/write_artifact_metadata.py
+          --artifact dist-release/${{ inputs.artifact-prefix }}-windows-${{ matrix.arch }}-setup.exe
+          --source-sha "$GITHUB_SHA"
+          --tag ${{ inputs.release-tag }}
+          --platform windows
+          --arch ${{ matrix.arch }}
+          --identity client-stamped-daemon-verified
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact-prefix }}-windows-${{ matrix.arch }}-setup
+          path: |
+            dist-release/${{ inputs.artifact-prefix }}-windows-${{ matrix.arch }}-setup.exe
+            dist-release/${{ inputs.artifact-prefix }}-windows-${{ matrix.arch }}-setup.exe.metadata.json

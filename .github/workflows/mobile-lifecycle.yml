@@ -1,0 +1,569 @@
+name: Mobile Lifecycle
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".fvmrc"
+      - ".github/workflows/mobile-lifecycle.yml"
+      - "scripts/mobile-lifecycle-regression.sh"
+      - "scripts/mobile_lifecycle/**"
+      - "scripts/build_android_native.sh"
+      - "apps/flutter_client/**"
+      - "client/android-native/**"
+      - "client/daemon/**"
+      - "client/tun/**"
+      - "contracts/**"
+      - "docs/explanation/connection-lifecycle.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      # Close same-head network/CI prerequisites; regression checks read the dependency graph.
+      - ".github/workflows/**"
+      - "client/netbind/**"
+      - "client/wireguard/**"
+      - "client/relay/**"
+      - "scripts/dplpmtud/**"
+      - "docs/reference/networking.md"
+      - "scripts/mtu-smoke.sh"
+      - "scripts/quality/**"
+  push:
+    branches: [main]
+    paths:
+      - ".fvmrc"
+      - ".github/workflows/mobile-lifecycle.yml"
+      - "scripts/mobile-lifecycle-regression.sh"
+      - "scripts/mobile_lifecycle/**"
+      - "scripts/build_android_native.sh"
+      - "apps/flutter_client/**"
+      - "client/android-native/**"
+      - "client/daemon/**"
+      - "client/tun/**"
+      - "contracts/**"
+      - "docs/explanation/connection-lifecycle.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      # Close same-head network/CI prerequisites; regression checks read the dependency graph.
+      - ".github/workflows/**"
+      - "client/netbind/**"
+      - "client/wireguard/**"
+      - "client/relay/**"
+      - "scripts/dplpmtud/**"
+      - "docs/reference/networking.md"
+      - "scripts/mtu-smoke.sh"
+      - "scripts/quality/**"
+  workflow_dispatch:
+    inputs:
+      validation_sha:
+        description: "Exact source commit to validate"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # A commit validation (push / pull_request) and a periodic health check
+  # (schedule / workflow_dispatch) are different obligations for the same
+  # ref. Sharing one concurrency group let a scheduled run cancel an
+  # in-flight commit validation, so each event class gets its own group and
+  # only a pull request cancels its own superseded predecessors.
+  group: mobile-lifecycle-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  P2WLAN_EXACT_HEAD: ${{ github.event.pull_request.head.sha || inputs.validation_sha || github.sha }}
+  P2WLAN_WORKFLOW_SHA: ${{ github.sha }}
+
+jobs:
+  flutter_contracts:
+    name: Flutter mobile lifecycle contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.P2WLAN_EXACT_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$P2WLAN_EXACT_HEAD"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Run Flutter lifecycle tests and write evidence
+        shell: bash
+        env:
+          P2WLAN_MOBILE_LIFECYCLE_ROUNDS: "3"
+          P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR: ${{ runner.temp }}/p2wlan-mobile-lifecycle-flutter
+        run: |
+          set +e
+          (cd apps/flutter_client && flutter pub get)
+          dependency_status=$?
+          if [[ "$dependency_status" -eq 0 ]]; then
+            bash scripts/mobile-lifecycle-regression.sh
+            test_status=$?
+          else
+            echo "Flutter dependency resolution failed; writing a failing component report." >&2
+            test_status="$dependency_status"
+            mkdir -p "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR"
+            python3 - "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/execution-records.json" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          pathlib.Path(sys.argv[1]).write_text(
+              json.dumps({"schema_version": 1, "records": []}) + "\n",
+              encoding="utf-8",
+          )
+          PY
+            python3 scripts/mobile_lifecycle/component_report.py \
+              --root . \
+              --component flutter \
+              --manifest scripts/mobile_lifecycle/manifests/flutter.json \
+              --source-head-sha "$P2WLAN_EXACT_HEAD" \
+              --workflow-sha "$P2WLAN_WORKFLOW_SHA" \
+              --execution-records "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/execution-records.json" \
+              --toolchain '{"runner":"flutter","dependency_resolution":"failed"}' \
+              --output "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/flutter.json"
+          fi
+          set -e
+          exit "$test_status"
+
+      - name: Upload Flutter lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mobile-lifecycle-flutter
+          path: ${{ runner.temp }}/p2wlan-mobile-lifecycle-flutter/flutter.json
+          if-no-files-found: error
+          retention-days: 14
+
+  android_jvm:
+    name: Android JVM mobile lifecycle contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.P2WLAN_EXACT_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$P2WLAN_EXACT_HEAD"
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Set up Rust Android target
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          targets: aarch64-linux-android
+
+      - name: Configure Android NDK and Flutter Gradle bridge
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
+          flutter_bin="$(command -v flutter)"
+          flutter_sdk="$(cd "$(dirname "$flutter_bin")/.." && pwd)"
+          printf 'flutter.sdk=%s\nsdk.dir=%s\n' "$flutter_sdk" "$sdk_root" \
+            > apps/flutter_client/android/local.properties
+          python3 -B scripts/release/test_android_ndk.py -v
+          python3 -B scripts/release/prepare_android_ndk.py \
+            --flutter-sdk "$FLUTTER_ROOT" \
+            --work-dir "$RUNNER_TEMP/p2wlan-android-ndk" \
+            --github-env "$GITHUB_ENV" \
+            --android-local-properties "$GITHUB_WORKSPACE/apps/flutter_client/android/local.properties" \
+            --android-sdk-root "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" \
+            --source-commit "$(git rev-parse HEAD)"
+
+      - name: Upload Android NDK input evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p2wlan-android-ndk-input-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p2wlan-android-ndk/evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Flutter dependencies
+        working-directory: apps/flutter_client
+        run: flutter pub get
+
+      - name: Run Android JVM lifecycle tests and write evidence
+        shell: bash
+        env:
+          P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR: ${{ runner.temp }}/p2wlan-mobile-lifecycle-android
+        run: |
+          set +e
+          bash scripts/mobile_lifecycle/run_android_jvm_tests.sh
+          test_status=$?
+          set -e
+          mkdir -p "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR"
+          python3 scripts/mobile_lifecycle/component_report.py \
+            --root . \
+            --component android_jvm \
+            --manifest scripts/mobile_lifecycle/manifests/android_jvm.json \
+            --source-head-sha "$P2WLAN_EXACT_HEAD" \
+            --workflow-sha "$P2WLAN_WORKFLOW_SHA" \
+            --execution-records "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/android-execution-records.json" \
+            --toolchain '{"runner":"gradle","task":":app:testDebugUnitTest","xml_root":"apps/flutter_client/build/app/test-results"}' \
+            --output "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/android_jvm.json"
+          exit "$test_status"
+
+      - name: Upload Android JVM lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mobile-lifecycle-android-jvm
+          path: ${{ runner.temp }}/p2wlan-mobile-lifecycle-android/android_jvm.json
+          if-no-files-found: error
+          retention-days: 14
+
+  rust_contracts:
+    name: Rust mobile lifecycle contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.P2WLAN_EXACT_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$P2WLAN_EXACT_HEAD"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          components: rustfmt, clippy
+
+      - name: Run Rust lifecycle tests and write evidence
+        shell: bash
+        env:
+          P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR: ${{ runner.temp }}/p2wlan-mobile-lifecycle-rust
+        run: |
+          set -u
+          mkdir -p "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR"
+          evidence_output="$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/rust-test-output.log"
+          : > "$evidence_output"
+
+          run_cargo_test() {
+            set +e
+            cargo test "$@" 2>&1 | tee -a "$evidence_output"
+            local pipeline_status=("${PIPESTATUS[@]}")
+            local command_status="${pipeline_status[0]}"
+            local tee_status="${pipeline_status[1]}"
+            set -u
+            if [[ "$command_status" -ne 0 || "$tee_status" -ne 0 ]]; then
+              return 1
+            fi
+            return 0
+          }
+
+          set +e
+          cargo fmt --all -- --check
+          format_status=$?
+          run_cargo_test -p p2wlan-android-native --lib
+          bridge_status=$?
+          run_cargo_test -p p2wlan-daemon control::websocket::route_tests::new_control_connection_survives_old_task_teardown --lib
+          control_status=$?
+          run_cargo_test -p p2wlan-daemon --lib candidate_refresh_generation_keeps_confirmed_relay_admission
+          path_status=$?
+
+          evidence_status=0
+          run_cargo_test -p p2wlan-android-native --lib lifecycle::tests -- --nocapture --test-threads=1 || evidence_status=1
+          run_cargo_test -p p2wlan-daemon mobile_lifecycle_evidence --lib -- --nocapture --test-threads=1 || evidence_status=1
+          run_cargo_test -p p2wlan-daemon control::websocket::route_tests::evidence_ml --lib -- --nocapture --test-threads=1 || evidence_status=1
+
+          records_status=0
+          python3 scripts/mobile_lifecycle/rust_test_records.py \
+            --test-output "$evidence_output" \
+            --manifest scripts/mobile_lifecycle/manifests/rust.json \
+            --output "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/execution-records.json"
+          records_status=$?
+          if [[ "$records_status" -ne 0 ]]; then
+            python3 - "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/execution-records.json" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          pathlib.Path(sys.argv[1]).write_text(
+              json.dumps({"schema_version": 1, "records": []}) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          fi
+
+          if [[ "$format_status" -eq 0 && "$bridge_status" -eq 0 && "$control_status" -eq 0 && "$path_status" -eq 0 && "$evidence_status" -eq 0 && "$records_status" -eq 0 ]]; then
+            result=pass
+          else
+            result=fail
+          fi
+          python3 scripts/mobile_lifecycle/component_report.py \
+            --root . \
+            --component rust \
+            --manifest scripts/mobile_lifecycle/manifests/rust.json \
+            --source-head-sha "$P2WLAN_EXACT_HEAD" \
+            --workflow-sha "$P2WLAN_WORKFLOW_SHA" \
+            --execution-records "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/execution-records.json" \
+            --toolchain '{"runner":"cargo","evidence_tests":["cargo test -p p2wlan-android-native --lib lifecycle::tests -- --nocapture --test-threads=1","cargo test -p p2wlan-daemon mobile_lifecycle_evidence --lib -- --nocapture --test-threads=1","cargo test -p p2wlan-daemon control::websocket::route_tests::evidence_ml --lib -- --nocapture --test-threads=1"]}' \
+            --output "$P2WLAN_MOBILE_LIFECYCLE_ARTIFACT_DIR/rust.json"
+          report_status=$?
+          if [[ "$result" == pass && "$report_status" -eq 0 ]]; then
+            exit 0
+          fi
+          exit 1
+
+      - name: Upload Rust lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mobile-lifecycle-rust
+          path: ${{ runner.temp }}/p2wlan-mobile-lifecycle-rust/rust.json
+          if-no-files-found: error
+          retention-days: 14
+
+  android_package:
+    name: Android package contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.P2WLAN_EXACT_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$P2WLAN_EXACT_HEAD"
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Set up Rust Android target
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          targets: aarch64-linux-android
+
+      - name: Configure Android NDK
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/test_android_ndk.py -v
+          python3 -B scripts/release/prepare_android_ndk.py \
+            --flutter-sdk "$FLUTTER_ROOT" \
+            --work-dir "$RUNNER_TEMP/p2wlan-android-ndk" \
+            --github-env "$GITHUB_ENV" \
+            --android-local-properties "$GITHUB_WORKSPACE/apps/flutter_client/android/local.properties" \
+            --android-sdk-root "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" \
+            --source-commit "$(git rev-parse HEAD)"
+
+      - name: Upload Android NDK input evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p2wlan-android-ndk-input-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p2wlan-android-ndk/evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Flutter dependencies
+        working-directory: apps/flutter_client
+        run: flutter pub get
+
+      - name: Restore Flutter-managed sources
+        run: bash scripts/release/hermetic_build.sh restore
+
+      - name: Build debug arm64 package
+        working-directory: apps/flutter_client
+        env:
+          P2WLAN_ANDROID_ABIS: arm64-v8a
+        run: flutter build apk --debug --target-platform android-arm64 --split-per-abi
+
+      - name: Restore Flutter-managed sources after package build
+        run: bash scripts/release/hermetic_build.sh restore
+
+      - name: Verify package identity and ABI
+        working-directory: apps/flutter_client
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk"
+          test -f "$apk"
+          actual_abis="$(unzip -Z1 "$apk" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u | paste -sd, -)"
+          test "$actual_abis" = "arm64-v8a"
+          test -z "$(git -C ../.. status --porcelain=v1 --untracked-files=no)"
+          sha256sum "$apk"
+
+      - name: Upload Android package contract artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mobile-lifecycle-android-package
+          path: apps/flutter_client/build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  aggregate:
+    name: Mobile Lifecycle Required
+    if: always()
+    needs:
+      - flutter_contracts
+      - android_jvm
+      - rust_contracts
+      - android_package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.P2WLAN_EXACT_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$P2WLAN_EXACT_HEAD"
+
+      - name: Download Flutter evidence
+        if: always()
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: mobile-lifecycle-flutter
+          path: ${{ runner.temp }}/mobile-lifecycle-download/flutter
+
+      - name: Download Android JVM evidence
+        if: always()
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: mobile-lifecycle-android-jvm
+          path: ${{ runner.temp }}/mobile-lifecycle-download/android_jvm
+
+      - name: Download Rust evidence
+        if: always()
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: mobile-lifecycle-rust
+          path: ${{ runner.temp }}/mobile-lifecycle-download/rust
+
+      - name: Assemble exact component reports
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          reports="$RUNNER_TEMP/mobile-lifecycle-reports"
+          downloads="$RUNNER_TEMP/mobile-lifecycle-download"
+          mkdir -p "$reports"
+          for component in flutter android_jvm rust; do
+            source="$downloads/$component/$component.json"
+            if [[ -f "$source" ]]; then
+              cp "$source" "$reports/$component.json"
+            else
+              echo "missing component evidence: $component.json" >&2
+            fi
+          done
+
+      - name: Write component job results
+        if: always()
+        env:
+          FLUTTER_RESULT: ${{ needs.flutter_contracts.result }}
+          ANDROID_JVM_RESULT: ${{ needs.android_jvm.result }}
+          RUST_RESULT: ${{ needs.rust_contracts.result }}
+          PACKAGE_RESULT: ${{ needs.android_package.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/mobile-lifecycle-job-results.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          values = {
+              "flutter": os.environ["FLUTTER_RESULT"],
+              "android_jvm": os.environ["ANDROID_JVM_RESULT"],
+              "rust": os.environ["RUST_RESULT"],
+              "package": os.environ["PACKAGE_RESULT"],
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(values, handle, sort_keys=True)
+              handle.write("\n")
+          PY
+
+      - name: Aggregate fail-closed lifecycle evidence
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/mobile_lifecycle/aggregate_evidence.py \
+            --reports-dir "$RUNNER_TEMP/mobile-lifecycle-reports" \
+            --source-head-sha "$P2WLAN_EXACT_HEAD" \
+            --workflow-sha "$P2WLAN_WORKFLOW_SHA" \
+            --job-results "$RUNNER_TEMP/mobile-lifecycle-job-results.json" \
+            --output "$RUNNER_TEMP/mobile-lifecycle-aggregate.json"
+          aggregate_status=$?
+          set -e
+          exit "$aggregate_status"
+
+      - name: Hash aggregate lifecycle evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          aggregate="$RUNNER_TEMP/mobile-lifecycle-aggregate.json"
+          test -f "$aggregate"
+          sha256sum "$aggregate" > "$aggregate.sha256"
+
+      - name: Upload aggregate lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mobile-lifecycle-aggregate
+          path: |
+            ${{ runner.temp }}/mobile-lifecycle-aggregate.json
+            ${{ runner.temp }}/mobile-lifecycle-aggregate.json.sha256
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,127 @@
+name: lan2wlan Release
+
+on:
+  push:
+    tags: ['v*-preview.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lan2wlan-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source and release tag
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          version="$(sed -n 's/^version: \([^+]*\).*/\1/p' apps/flutter_client/pubspec.yaml)"
+          case "$GITHUB_REF_NAME" in "v$version"|"v$version-"*) ;; *) exit 1 ;; esac
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          components: rustfmt
+      - name: Verify repository contracts
+        run: |
+          python3 scripts/docs/verify_repository.py
+          python3 scripts/quality/check_code_health.py --base-ref origin/main
+          python3 -m unittest discover -s scripts/quality/tests -p 'test_*.py'
+          for path in scripts/install-server.sh scripts/deploy-server.sh scripts/p2wlan-server; do
+            bash -n "$path"
+          done
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: |
+            server/go.sum
+            client/exit-forwarder/go.sum
+      - name: Verify server authorization and forwarding
+        run: |
+          (cd server && go test ./...)
+          (cd client/exit-forwarder && go test ./...)
+
+  desktop:
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.')
+    uses: ./.github/workflows/desktop-release-build.yml
+    with:
+      artifact-prefix: lan2wlan
+      release-tag: ${{ github.ref_name }}
+
+  windows-server:
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.')
+    uses: ./.github/workflows/windows-server-bundle.yml
+
+  publish:
+    needs: [quality, desktop, windows-server]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: lan2wlan-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify all four install packages
+        working-directory: release-assets
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          expected = {
+              "lan2wlan-windows-x64-setup.exe": ("windows", "x64"),
+              "lan2wlan-macos-x64.dmg": ("macos", "x64"),
+              "lan2wlan-macos-arm64.dmg": ("macos", "arm64"),
+              "lan2wlan-server-windows-x64-setup.exe": ("windows-server", "x64"),
+          }
+          totals = []
+          for name, (platform, arch) in sorted(expected.items()):
+              artifact = Path(name)
+              metadata = json.loads(Path(name + ".metadata.json").read_text())
+              with artifact.open("rb") as handle:
+                  digest = hashlib.file_digest(handle, "sha256").hexdigest()
+              checks = {
+                  "artifact": name,
+                  "source_sha": os.environ["GITHUB_SHA"],
+                  "tag": os.environ["GITHUB_REF_NAME"],
+                  "platform": platform,
+                  "arch": arch,
+                  "sha256": digest,
+                  "bytes": artifact.stat().st_size,
+              }
+              if any(metadata.get(key) != value for key, value in checks.items()):
+                  raise SystemExit(f"Package metadata mismatch for {name}")
+              totals.append(f"{digest}  {name}\n")
+          Path("SHA256SUMS.txt").write_text("".join(totals), encoding="ascii")
+          PY
+      - name: Upload draft and publish after all assets are present
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          else
+            args=(--repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "lan2wlan $GITHUB_REF_NAME")
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" "${args[@]}" \
+              --notes "Windows client and server installers, plus Intel and Apple Silicon macOS disk images. The macOS app uses ad-hoc signing. Exit routing currently supports HTTP and HTTPS proxy traffic."
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+            ./*.exe ./*.dmg ./*.metadata.json SHA256SUMS.txt
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

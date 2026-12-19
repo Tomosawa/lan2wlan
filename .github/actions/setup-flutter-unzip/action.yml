@@ -1,0 +1,16 @@
+name: Set up unzip for Windows Flutter
+description: Provide the ZIP extractor required by Flutter's Git Bash setup
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (Get-Command unzip.exe -ErrorAction SilentlyContinue) { return }
+        choco install unzip --version=6.0.0.20250209 --no-progress -y
+        if ($LASTEXITCODE -ne 0) { throw 'Could not install unzip for Flutter.' }
+        $bin = Join-Path $env:ChocolateyInstall 'bin'
+        if (-not (Test-Path -LiteralPath (Join-Path $bin 'unzip.exe'))) {
+          throw 'Chocolatey did not install the unzip executable.'
+        }
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin

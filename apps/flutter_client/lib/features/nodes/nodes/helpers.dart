@@ -1,0 +1,165 @@
+part of '../nodes_page.dart';
+
+bool _peerNeedsAttention(PeerSnapshot peer) {
+  if (_peerIsOffline(peer)) return false;
+  if (peer.lastError != null) return true;
+  return peer.online && !peer.isDirectVerified && !peer.isRelayVerified;
+}
+
+bool _peerIsOffline(PeerSnapshot peer) =>
+    !peer.online || peer.path == 'offline';
+
+bool _canRunSpeedTest(PeerSnapshot peer) =>
+    peer.online &&
+    peer.activePath == 'direct' &&
+    peer.isDirectVerified &&
+    peer.virtualIp.trim().isNotEmpty;
+
+String _speedTestUnavailableMessage(AppStrings strings) =>
+    strings.nodesSpeedTestDirectRequired;
+
+String _connectionLabel(AppStrings strings, PeerSnapshot peer) {
+  if (_peerIsOffline(peer)) return strings.offline;
+  if (peer.path == 'relay') {
+    // Only a matching encrypted relay probe ACK is "中继已验证" (the daemon's
+    // relay_confirmed_endpoint is set solely by that ACK).
+    return peer.isRelayVerified ? strings.relay : strings.probing;
+  }
+  if (peer.path == 'direct_trial' || peer.path == 'probing') {
+    // A candidate probe RTT is NOT a connection: show it only inside the
+    // probing label, never as the peer's latency.
+    return strings.probingWithProbeRtt(peer.probeLatencyMs);
+  }
+  if (peer.path == 'direct') {
+    // "直连已验证" requires the daemon's encrypted direct validation ACK.
+    if (!peer.isDirectVerified) return strings.probing;
+    return switch (peer.connectionType) {
+      'public_udp' => strings.directTypePublic,
+      'lan' => strings.directTypeLan,
+      'overlay' => strings.directTypeOverlay,
+      _ => strings.direct,
+    };
+  }
+  return strings.pathLabel(peer.path);
+}
+
+/// First-level path label: short, and never a stale direct/relay claim for an
+/// offline device. Offline always wins.
+String _rowPathLabel(AppStrings strings, PeerSnapshot peer) {
+  if (_peerIsOffline(peer)) return strings.offline;
+  if (peer.path == 'probing' || peer.path == 'direct_trial') {
+    return strings.probing;
+  }
+  if (peer.isRelayVerified) return strings.relay;
+  if (peer.path == 'direct' && peer.isDirectVerified) return strings.direct;
+  return strings.probing;
+}
+
+/// Semantic but low-saturation dot color: direct=good, relay=neutral accent,
+/// probing=warn, offline=neutral. Text always accompanies the dot.
+Color _rowStatusColor(BuildContext context, PeerSnapshot peer) {
+  final c = P2WlanColors.of(context);
+  if (_peerIsOffline(peer)) return c.offline;
+  if (!peer.isDirectVerified && !peer.isRelayVerified) return c.probing;
+  return switch (peer.path) {
+    'direct' => c.direct,
+    'relay' => c.relay,
+    'probing' || 'direct_trial' => c.probing,
+    _ => c.offline,
+  };
+}
+
+String _formatLastSeen(PeerSnapshot peer) {
+  final value = peer.lastSeenAt;
+  if (value == null) return '—';
+  final local = value.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${local.year}-${two(local.month)}-${two(local.day)} ${two(local.hour)}:${two(local.minute)}';
+}
+
+enum _NodeFilter { all, online, direct, relay, attention, offline }
+
+const _desktopNodeFilters = [
+  _NodeFilter.all,
+  _NodeFilter.online,
+  _NodeFilter.offline,
+];
+
+enum _NodeSort { recommended, name, latency }
+
+bool _filterMatches(_NodeFilter filter, PeerSnapshot peer) {
+  return switch (filter) {
+    _NodeFilter.all => true,
+    _NodeFilter.online => peer.online && !_peerIsOffline(peer),
+    _NodeFilter.direct => peer.isDirectVerified,
+    _NodeFilter.relay => peer.isRelayVerified,
+    _NodeFilter.attention => _peerNeedsAttention(peer),
+    _NodeFilter.offline => _peerIsOffline(peer),
+  };
+}
+
+List<NetworkPeerSnapshot> _applySearch(
+  List<NetworkPeerSnapshot> peers,
+  String query,
+) {
+  final trimmed = query.trim().toLowerCase();
+  if (trimmed.isEmpty) return peers;
+  return peers
+      .where(
+        (peer) =>
+            peer.peer.displayName.toLowerCase().contains(trimmed) ||
+            peer.peer.virtualIp.toLowerCase().contains(trimmed) ||
+            peer.peer.nodeId.toLowerCase().contains(trimmed) ||
+            (peer.roomName?.toLowerCase().contains(trimmed) ?? false),
+      )
+      .toList(growable: false);
+}
+
+List<NetworkPeerSnapshot> _applySort(
+  List<NetworkPeerSnapshot> peers,
+  _NodeSort sort,
+) {
+  // Preserve each scope's order, and never re-sort the default view on RTT.
+  // Filter before sorting; only the explicit, mutable sorts need a copy.
+  switch (sort) {
+    case _NodeSort.recommended:
+      return [
+        ...peers.where((item) => item.online),
+        ...peers.where((item) => !item.online),
+      ];
+    case _NodeSort.name:
+      return [...peers]..sort((a, b) => _compareByName(a.peer, b.peer));
+    case _NodeSort.latency:
+      return [...peers]..sort(_compareByLatency);
+  }
+}
+
+int _compareByName(PeerSnapshot left, PeerSnapshot right) {
+  return left.displayName.toLowerCase().compareTo(
+    right.displayName.toLowerCase(),
+  );
+}
+
+/// Verified latency ascending; peers without a verified latency sort last.
+/// Probe RTT is never treated as a latency for sorting.
+int _compareByLatency(NetworkPeerSnapshot a, NetworkPeerSnapshot b) {
+  final left = a.peer;
+  final right = b.peer;
+  final leftLatency = a.online ? left.latencyMs : null;
+  final rightLatency = b.online ? right.latencyMs : null;
+  if (leftLatency == null && rightLatency == null) {
+    return _compareByName(left, right);
+  }
+  if (leftLatency == null) return 1;
+  if (rightLatency == null) return -1;
+  final byLatency = leftLatency.compareTo(rightLatency);
+  if (byLatency != 0) return byLatency;
+  return _compareByName(left, right);
+}
+
+/// Cached room catalogs remain inspectable, but cannot satisfy a live filter.
+bool _networkFilterMatches(_NodeFilter filter, NetworkPeerSnapshot item) {
+  if (filter == _NodeFilter.all) return true;
+  if (!item.current) return filter == _NodeFilter.attention;
+  return _filterMatches(filter, item.peer);
+}

@@ -1,0 +1,1022 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:window_manager/window_manager.dart';
+
+import '../../app/app_constants.dart';
+import '../../app/app_strings.dart';
+import '../../app/app_theme.dart';
+import '../../app/app_tokens.dart';
+import '../../app/p2wlan_colors.dart';
+import '../../core/api/control_api.dart';
+import '../../core/capabilities/platform_capabilities.dart';
+import '../../core/models/diagnostics_models.dart';
+import '../../core/state/settings_store.dart';
+import '../../core/state/status_store.dart';
+import '../../shared/widgets/app_motion.dart';
+import '../../shared/widgets/app_select.dart';
+import '../../shared/widgets/desktop_icon.dart';
+import '../../shared/widgets/windows_window_controls.dart';
+import 'login_errors.dart';
+
+class LoginPage extends StatefulWidget {
+  const LoginPage({
+    super.key,
+    required this.settingsStore,
+    required this.statusStore,
+    required this.onAuthenticated,
+    this.capabilities,
+    this.controlApi,
+    this.onCancel,
+    this.isReauthentication = false,
+    this.languageCode,
+    this.onLanguageChanged,
+    this.themeMode,
+    this.onThemeModeChanged,
+  });
+
+  final SettingsStore settingsStore;
+  final StatusStore statusStore;
+  final VoidCallback onAuthenticated;
+  final VoidCallback? onCancel;
+  final bool isReauthentication;
+  final String? languageCode;
+  final Future<void> Function(String languageCode)? onLanguageChanged;
+  final AppThemeMode? themeMode;
+  final Future<void> Function(AppThemeMode themeMode)? onThemeModeChanged;
+
+  /// Platform capability override, primarily for tests. Defaults to the
+  /// current platform when omitted.
+  final PlatformCapabilities? capabilities;
+
+  /// Auth client override, primarily for tests. When injected, this page does
+  /// not take ownership and will not close it.
+  final ControlApi? controlApi;
+
+  @override
+  State<LoginPage> createState() => _LoginPageState();
+}
+
+class _LoginPageState extends State<LoginPage> {
+  late final TextEditingController _controlServerController;
+  late final TextEditingController _emailController;
+  late final TextEditingController _passwordController;
+  late final ControlApi _controlApi;
+  late final bool _ownsControlApi;
+  late final PlatformCapabilities _capabilities;
+
+  var _register = false;
+  var _submitting = false;
+  var _showPassword = false;
+  final _serverFocus = FocusNode();
+  final _identifierFocus = FocusNode();
+  final _passwordFocus = FocusNode();
+  final _submissionErrorKey = GlobalKey();
+  _ServerFieldError? _serverError;
+  var _identifierError = false;
+  var _passwordError = false;
+  _SubmissionFailure? _submissionError;
+  String? _localLanguageCode;
+  AppThemeMode? _localThemeMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _capabilities = widget.capabilities ?? PlatformCapabilities.current();
+    _ownsControlApi = widget.controlApi == null;
+    _controlApi = widget.controlApi ?? ControlApi();
+    final settings = widget.settingsStore.settings;
+    _controlServerController = TextEditingController(
+      text: settings.controlServer,
+    );
+    _emailController = TextEditingController(
+      text: settings.accountUsername.trim().isNotEmpty
+          ? settings.accountUsername.trim()
+          : settings.accountEmail.trim(),
+    );
+    _passwordController = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    if (_ownsControlApi) {
+      _controlApi.close();
+    }
+    _controlServerController.dispose();
+    _emailController.dispose();
+    _passwordController.dispose();
+    _serverFocus.dispose();
+    _identifierFocus.dispose();
+    _passwordFocus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _selectLanguage(String code) async {
+    setState(() => _localLanguageCode = code);
+    if (widget.onLanguageChanged != null) {
+      await widget.onLanguageChanged!(code);
+      return;
+    }
+    try {
+      await widget.settingsStore.updateLanguageCode(code);
+    } catch (_) {
+      // Keep active UI switch even if pre-auth disk persistence is unavailable.
+    }
+  }
+
+  Future<void> _toggleTheme(bool isDark) async {
+    final nextMode = isDark ? AppThemeMode.light : AppThemeMode.dark;
+    if (widget.onThemeModeChanged != null) {
+      await widget.onThemeModeChanged!(nextMode);
+      return;
+    }
+    setState(() => _localThemeMode = nextMode);
+    try {
+      await widget.settingsStore.updateThemeMode(nextMode.code);
+    } catch (_) {
+      // Keep active UI switch even if pre-auth disk persistence is unavailable.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scopedStrings = AppStringsScope.of(context);
+    final effectiveLanguageCode =
+        widget.languageCode ??
+        _localLanguageCode ??
+        scopedStrings.appLanguage.code;
+    final strings = AppStrings.fromCode(effectiveLanguageCode);
+
+    Widget buildBody(BuildContext themedContext) {
+      final theme = Theme.of(themedContext);
+      final colors = P2WlanColors.of(themedContext);
+      final isDark = theme.brightness == Brightness.dark;
+      final desktop = AppTokens.isDesktopPlatform(theme.platform);
+      final desktopCopy = _capabilities.canActAsLocalVpnNode;
+      final size = MediaQuery.sizeOf(themedContext);
+      final compactWidth = size.width < 600;
+      final narrowWidth = size.width < 400;
+      final motionDuration = AppMotion.durationOf(themedContext);
+      final serverErrorText = switch (_serverError) {
+        _ServerFieldError.required => strings.loginServerRequiredTitle,
+        _ServerFieldError.invalid => strings.loginErrorInvalidServerTitle,
+        null => null,
+      };
+      final identifierErrorText = _identifierError
+          ? strings.loginErrorEmailRequired
+          : null;
+      final passwordErrorText = _passwordError
+          ? strings.loginErrorPasswordTooShort
+          : null;
+      final activeBanner = _submissionError?.resolve(strings);
+      final credentialFailure = _submissionError?.isCredentialFailure == true;
+
+      return PopScope(
+        canPop: !_submitting,
+        child: Scaffold(
+          body: Stack(
+            children: [
+              if (_usesWindowsWindowControls)
+                const Positioned(
+                  top: 0,
+                  left: 0,
+                  right: WindowsWindowControls.width,
+                  height: 52,
+                  child: DragToMoveArea(child: SizedBox.expand()),
+                ),
+              SafeArea(
+                minimum: EdgeInsets.only(
+                  top: _usesWindowsWindowControls
+                      ? AppTokens.desktopToolbarHeight
+                      : 0,
+                ),
+                child: Center(
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.fromLTRB(
+                      compactWidth ? AppTokens.space20 : AppTokens.space28,
+                      narrowWidth ? AppTokens.space16 : AppTokens.space24,
+                      compactWidth ? AppTokens.space20 : AppTokens.space28,
+                      narrowWidth ? AppTokens.space20 : AppTokens.space28,
+                    ),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _LoginHeaderBar(
+                            desktop: desktop,
+                            isDark: isDark,
+                            submitting: _submitting,
+                            strings: strings,
+                            onSelectLanguage: _selectLanguage,
+                            onToggleTheme: () =>
+                                unawaited(_toggleTheme(isDark)),
+                          ),
+                          SizedBox(
+                            height: narrowWidth
+                                ? AppTokens.space16
+                                : AppTokens.space20,
+                          ),
+                          if (widget.isReauthentication) ...[
+                            Text(
+                              strings.signInAgain,
+                              style: theme.textTheme.headlineSmall,
+                            ),
+                            const SizedBox(height: AppTokens.space8),
+                          ],
+                          // Keep the server instructions and form in the first viewport
+                          // instead of repeating setup copy at large text sizes.
+                          if (widget.isReauthentication ||
+                              !compactWidth ||
+                              MediaQuery.textScalerOf(themedContext)
+                                      .scale(14) <=
+                                  18)
+                            AnimatedSwitcher(
+                              duration: motionDuration,
+                              switchInCurve: AppMotion.curve,
+                              switchOutCurve: AppMotion.curve,
+                              layoutBuilder: (currentChild, previousChildren) =>
+                                  Stack(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    children: [
+                                      ...previousChildren,
+                                      ?currentChild,
+                                    ],
+                                  ),
+                              child: Text(
+                                widget.isReauthentication
+                                    ? strings.reauthSubtitle
+                                    : desktopCopy
+                                    ? strings.loginSubtitleDesktop
+                                    : strings.loginSubtitleMobile,
+                                key: ValueKey(
+                                  'subtitle-${widget.isReauthentication}-${strings.appLanguage.code}',
+                                ),
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: colors.textSecondary,
+                                ),
+                              ),
+                            ),
+                          SizedBox(
+                            height: narrowWidth
+                                ? AppTokens.space8
+                                : AppTokens.space20,
+                          ),
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: compactWidth
+                                  ? Colors.transparent
+                                  : theme.colorScheme.surface,
+                              borderRadius: BorderRadius.circular(
+                                AppTokens.radiusMd,
+                              ),
+                            ),
+                            child: Padding(
+                              padding: EdgeInsets.all(
+                                compactWidth ? 0 : AppTokens.space16,
+                              ),
+                              child: AnimatedSize(
+                                duration: motionDuration,
+                                curve: AppMotion.curve,
+                                alignment: Alignment.topCenter,
+                                child: AutofillGroup(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      TextField(
+                                        key: const ValueKey('login-server'),
+                                        controller: _controlServerController,
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          height: 1.4,
+                                          color: theme.colorScheme.onSurface,
+                                        ),
+                                        focusNode: _serverFocus,
+                                        onChanged: (_) =>
+                                            _clearErrors(server: true),
+                                        onSubmitted: (_) =>
+                                            _identifierFocus.requestFocus(),
+                                        decoration: InputDecoration(
+                                          labelText: strings.loginServerAddress,
+                                          helperText: serverErrorText == null
+                                              ? strings
+                                                    .loginServerRequiredHelper
+                                              : null,
+                                          helperMaxLines: 12,
+                                          errorText: serverErrorText,
+                                          errorMaxLines: 10,
+                                        ),
+                                        autocorrect: false,
+                                        enableSuggestions: false,
+                                        keyboardType: TextInputType.url,
+                                        textInputAction: TextInputAction.next,
+                                        enabled: !_submitting,
+                                      ),
+                                      if (_serverError != null) ...[
+                                        const SizedBox(
+                                          height: AppTokens.space6,
+                                        ),
+                                        Text(
+                                          _serverError ==
+                                                  _ServerFieldError.invalid
+                                              ? strings
+                                                    .loginErrorInvalidServerBody
+                                              : strings
+                                                    .loginServerRequiredHelper,
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(
+                                                color: theme.colorScheme.error,
+                                              ),
+                                        ),
+                                      ],
+                                      const SizedBox(height: AppTokens.space12),
+                                      TextField(
+                                        key: const ValueKey('login-identifier'),
+                                        controller: _emailController,
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          height: 1.4,
+                                          color: theme.colorScheme.onSurface,
+                                        ),
+                                        focusNode: _identifierFocus,
+                                        enabled: !_submitting,
+                                        onChanged: (_) =>
+                                            _clearErrors(identifier: true),
+                                        decoration: InputDecoration(
+                                          labelText: _register
+                                              ? strings.email
+                                              : strings.loginIdentifier,
+                                          errorText: identifierErrorText,
+                                          errorMaxLines: 10,
+                                        ),
+                                        autocorrect: false,
+                                        enableSuggestions: false,
+                                        keyboardType: _register
+                                            ? TextInputType.emailAddress
+                                            : TextInputType.text,
+                                        autofillHints: const [
+                                          AutofillHints.email,
+                                        ],
+                                        textInputAction: TextInputAction.next,
+                                        onSubmitted: (_) =>
+                                            _passwordFocus.requestFocus(),
+                                      ),
+                                      const SizedBox(height: AppTokens.space12),
+                                      TextField(
+                                        key: const ValueKey('login-password'),
+                                        controller: _passwordController,
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          height: 1.4,
+                                          color: theme.colorScheme.onSurface,
+                                        ),
+                                        focusNode: _passwordFocus,
+                                        enabled: !_submitting,
+                                        onChanged: (_) =>
+                                            _clearErrors(password: true),
+                                        decoration: InputDecoration(
+                                          labelText: strings.password,
+                                          errorText: passwordErrorText,
+                                          errorMaxLines: 10,
+                                          suffixIcon: IconButton(
+                                            tooltip: _showPassword
+                                                ? strings.hidePassword
+                                                : strings.showPassword,
+                                            onPressed: _submitting
+                                                ? null
+                                                : () => setState(
+                                                    () => _showPassword =
+                                                        !_showPassword,
+                                                  ),
+                                            icon: Icon(
+                                              _showPassword
+                                                  ? Icons
+                                                        .visibility_off_outlined
+                                                  : Icons.visibility_outlined,
+                                            ),
+                                          ),
+                                        ),
+                                        autocorrect: false,
+                                        enableSuggestions: false,
+                                        obscureText: !_showPassword,
+                                        autofillHints: [
+                                          _register
+                                              ? AutofillHints.newPassword
+                                              : AutofillHints.password,
+                                        ],
+                                        textInputAction: TextInputAction.done,
+                                        onSubmitted: (_) =>
+                                            _submitting ? null : _submit(),
+                                      ),
+                                      if (credentialFailure) ...[
+                                        const SizedBox(
+                                          height: AppTokens.space8,
+                                        ),
+                                        Semantics(
+                                          key: _submissionErrorKey,
+                                          liveRegion: true,
+                                          child: _LoginErrorBanner(
+                                            error: activeBanner!,
+                                          ),
+                                        ),
+                                      ],
+                                      const SizedBox(height: AppTokens.space16),
+                                      ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          minHeight: desktop
+                                              ? AppTokens.desktopControlHeight
+                                              : AppTokens.minTouchTarget,
+                                        ),
+                                        child: FilledButton.icon(
+                                          onPressed: _submitting
+                                              ? null
+                                              : _submit,
+                                          icon:
+                                              _submitting &&
+                                                  !MediaQuery.disableAnimationsOf(
+                                                    themedContext,
+                                                  )
+                                              ? const SizedBox.square(
+                                                  dimension: 16,
+                                                  child:
+                                                      CircularProgressIndicator(
+                                                        strokeWidth: 2,
+                                                      ),
+                                                )
+                                              : Icon(
+                                                  _register
+                                                      ? Icons
+                                                            .person_add_outlined
+                                                      : Icons.login_rounded,
+                                                ),
+                                          label: AnimatedSwitcher(
+                                            duration: motionDuration,
+                                            switchInCurve: AppMotion.curve,
+                                            switchOutCurve: AppMotion.curve,
+                                            child: Text(
+                                              _submitting
+                                                  ? (_register
+                                                        ? strings
+                                                              .creatingAccount
+                                                        : strings.signingIn)
+                                                  : (_register
+                                                        ? strings.createAccount
+                                                        : strings.signIn),
+                                              key: ValueKey(
+                                                'submit-$_submitting-$_register-${strings.appLanguage.code}',
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      if (!widget.isReauthentication)
+                                        TextButton(
+                                          onPressed: _submitting
+                                              ? null
+                                              : _toggleMode,
+                                          child: AnimatedSwitcher(
+                                            duration: motionDuration,
+                                            switchInCurve: AppMotion.curve,
+                                            switchOutCurve: AppMotion.curve,
+                                            child: Text(
+                                              _register
+                                                  ? strings.alreadyHaveAccount
+                                                  : strings.noAccountYet,
+                                              key: ValueKey(
+                                                'mode-toggle-$_register-${strings.appLanguage.code}',
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (widget.onCancel != null)
+                                        TextButton(
+                                          key: const ValueKey('login-cancel'),
+                                          onPressed: _submitting
+                                              ? null
+                                              : widget.onCancel,
+                                          child: Text(strings.cancel),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: AppTokens.space12),
+                          ConstrainedBox(
+                            key: credentialFailure ? null : _submissionErrorKey,
+                            constraints: const BoxConstraints(minHeight: 64),
+                            child: AnimatedSwitcher(
+                              duration: motionDuration,
+                              switchInCurve: AppMotion.curve,
+                              switchOutCurve: AppMotion.curve,
+                              layoutBuilder: (currentChild, previousChildren) =>
+                                  Stack(
+                                    alignment: Alignment.topCenter,
+                                    children: [
+                                      ...previousChildren,
+                                      ?currentChild,
+                                    ],
+                                  ),
+                              transitionBuilder: (child, anim) =>
+                                  FadeTransition(opacity: anim, child: child),
+                              child: activeBanner == null || credentialFailure
+                                  ? const SizedBox.shrink()
+                                  : Semantics(
+                                      liveRegion: true,
+                                      child: _LoginErrorBanner(
+                                        error: activeBanner,
+                                      ),
+                                    ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget content = Builder(builder: buildBody);
+    if (_localThemeMode != null && widget.onThemeModeChanged == null) {
+      final targetTheme = switch (_localThemeMode!) {
+        AppThemeMode.light => AppTheme.lightTheme,
+        AppThemeMode.dark => AppTheme.darkTheme,
+        AppThemeMode.system =>
+          MediaQuery.platformBrightnessOf(context) == Brightness.dark
+              ? AppTheme.darkTheme
+              : AppTheme.lightTheme,
+      };
+      content = AnimatedTheme(
+        data: targetTheme,
+        duration: AppMotion.navigationDurationOf(context),
+        curve: AppMotion.curve,
+        child: content,
+      );
+    }
+    return AppStringsScope(strings: strings, child: content);
+  }
+
+  void _clearErrors({
+    bool server = false,
+    bool identifier = false,
+    bool password = false,
+  }) {
+    setState(() {
+      if (server) _serverError = null;
+      if (identifier) _identifierError = false;
+      if (password) _passwordError = false;
+      _submissionError = null;
+    });
+  }
+
+  void _toggleMode() {
+    _passwordController.clear();
+    setState(() {
+      _register = !_register;
+      _showPassword = false;
+      _serverError = null;
+      _identifierError = false;
+      _passwordError = false;
+      _submissionError = null;
+    });
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final email = _emailController.text.trim();
+    final password = _passwordController.text;
+    _ServerFieldError? serverError;
+    if (_controlServerController.text.trim().isEmpty) {
+      serverError = _ServerFieldError.required;
+    } else {
+      try {
+        normalizeControlServer(_controlServerController.text);
+      } on FormatException {
+        serverError = _ServerFieldError.invalid;
+      }
+    }
+    setState(() {
+      _serverError = serverError;
+      _identifierError = email.isEmpty;
+      _passwordError = password.length < 6;
+      _submissionError = null;
+    });
+    final invalidFocus = serverError != null
+        ? _serverFocus
+        : _identifierError
+        ? _identifierFocus
+        : _passwordError
+        ? _passwordFocus
+        : null;
+    if (invalidFocus != null) {
+      invalidFocus.requestFocus();
+      return;
+    }
+    final statusStore = widget.statusStore;
+    final settingsStore = widget.settingsStore;
+    final sessionRevision = statusStore.sessionRevision;
+    final startingSettings = settingsStore.settings;
+    bool sessionIsCurrent() =>
+        mounted &&
+        identical(statusStore, widget.statusStore) &&
+        identical(settingsStore, widget.settingsStore) &&
+        statusStore.sessionRevision == sessionRevision &&
+        settingsStore.settings.authToken == startingSettings.authToken &&
+        settingsStore.settings.controlServer == startingSettings.controlServer;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _submitting = true);
+    var acceptedAuthResponse = false;
+    try {
+      final session = await _controlApi.authenticate(
+        mode: _register ? AuthMode.register : AuthMode.login,
+        controlServer: _controlServerController.text,
+        email: email,
+        password: password,
+      );
+      if (!sessionIsCurrent()) return;
+      acceptedAuthResponse = true;
+      final settings = widget.settingsStore.settings;
+      final accountEmail = session.user?['email']?.toString().trim();
+      final accountUsername = session.user?['username']?.toString().trim();
+      final sameKnownAccount =
+          session.controlServer == settings.controlServer &&
+          (email.toLowerCase() == settings.accountEmail.toLowerCase() ||
+              email == settings.accountUsername);
+      final fallbackUsername = email.contains('@')
+          ? (sameKnownAccount ? settings.accountUsername : '')
+          : email;
+      final deviceName = settings.deviceName.trim().isEmpty
+          ? await resolveDefaultDeviceName()
+          : settings.deviceName.trim();
+      if (!sessionIsCurrent()) return;
+      await widget.settingsStore.updateSettings(
+        settings.copyWith(
+          controlServer: session.controlServer,
+          authToken: session.token,
+          accountEmail: accountEmail == null || accountEmail.isEmpty
+              ? (email.contains('@') ? email.trim().toLowerCase() : '')
+              : accountEmail.toLowerCase(),
+          accountUsername: accountUsername ?? fallbackUsername,
+          deviceName: deviceName,
+        ),
+      );
+      bool authenticatedSessionIsCurrent() =>
+          mounted &&
+          widget.settingsStore.settings.authToken == session.token &&
+          widget.settingsStore.settings.controlServer == session.controlServer;
+      if (!authenticatedSessionIsCurrent()) return;
+      await widget.statusStore.refresh();
+      if (authenticatedSessionIsCurrent()) widget.onAuthenticated();
+    } on RegistrationPending catch (pending) {
+      if (!sessionIsCurrent()) return;
+      _passwordController.clear();
+      setState(() {
+        _register = false;
+        _submitting = false;
+      });
+      await _showPendingRegistration(pending);
+    } catch (error) {
+      if (mounted && (acceptedAuthResponse || sessionIsCurrent())) {
+        _presentError(
+          error is AccountSessionChangeException
+              ? const _SubmissionFailure.banner(_LoginBannerKind.networkBusy)
+              : error is SettingsCredentialRestoreException
+              ? const _SubmissionFailure.banner(
+                  _LoginBannerKind.credentialRestoreFailed,
+                )
+              : _SubmissionFailure.error(error),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
+    }
+  }
+
+  Future<void> _showPendingRegistration(RegistrationPending pending) {
+    final strings = AppStringsScope.of(context);
+    return showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text(strings.registrationPendingTitle),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(strings.registrationPendingHint),
+            const SizedBox(height: 16),
+            SelectableText(pending.applicationId),
+            const SizedBox(height: 8),
+            SelectableText(pending.approvalCode),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(strings.registrationPendingDone),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _presentError(_SubmissionFailure failure) {
+    if (!mounted) return;
+    setState(() {
+      _submissionError = failure;
+      if (failure.isCredentialFailure) _showPassword = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final target = _submissionErrorKey.currentContext;
+      if (!mounted ||
+          _submissionError != failure ||
+          target == null ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
+      if (failure.isCredentialFailure &&
+          AppTokens.isDesktopPlatform(Theme.of(target).platform) &&
+          FocusScope.of(context).focusedChild == null) {
+        _passwordController.selection = TextSelection(
+          baseOffset: 0,
+          extentOffset: _passwordController.text.length,
+        );
+        _passwordFocus.requestFocus();
+      }
+      Scrollable.ensureVisible(
+        target,
+        alignment: 1,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : AppTokens.durationMedium,
+      );
+    });
+  }
+}
+
+class _LoginHeaderBar extends StatelessWidget {
+  const _LoginHeaderBar({
+    required this.desktop,
+    required this.isDark,
+    required this.submitting,
+    required this.strings,
+    required this.onSelectLanguage,
+    required this.onToggleTheme,
+  });
+
+  final bool desktop;
+  final bool isDark;
+  final bool submitting;
+  final AppStrings strings;
+  final ValueChanged<String> onSelectLanguage;
+  final VoidCallback onToggleTheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = P2WlanColors.of(context);
+    final controlHeight = desktop
+        ? AppTokens.desktopControlHeight
+        : AppTokens.minTouchTarget;
+    final controlRadius = desktop ? AppTokens.radiusSm : AppTokens.radiusMd;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final textScale = MediaQuery.textScalerOf(context).scale(13) / 13;
+        final selectWidth = (132 * textScale).clamp(
+          120.0,
+          (constraints.maxWidth - controlHeight - AppTokens.space8).clamp(
+            120.0,
+            188.0,
+          ),
+        );
+        final brand = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DesktopIcon('infinity', size: 32, color: theme.colorScheme.primary),
+            const SizedBox(width: AppTokens.space8),
+            Flexible(
+              child: Text(
+                p2wlanAppName,
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.3,
+                  color: theme.colorScheme.onSurface,
+                ),
+              ),
+            ),
+          ],
+        );
+        final controls = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AppSelect<String>(
+              key: const ValueKey('login-language-select'),
+              width: selectWidth,
+              leadingIcon: Icons.language_rounded,
+              tooltip: strings.languageSelectorTooltip,
+              menuTitle: strings.language,
+              value: strings.appLanguage.code,
+              options: [
+                for (final language in AppLanguage.values)
+                  AppSelectOption(
+                    value: language.code,
+                    label: strings.languageLabel(language.code),
+                  ),
+              ],
+              onChanged: submitting ? null : onSelectLanguage,
+            ),
+            const SizedBox(width: AppTokens.space8),
+            Tooltip(
+              message: strings.themeSwitchTooltip,
+              child: SizedBox(
+                width: controlHeight,
+                height: controlHeight,
+                child: OutlinedButton(
+                  key: const ValueKey('login-theme-toggle'),
+                  onPressed: submitting ? null : onToggleTheme,
+                  style: OutlinedButton.styleFrom(
+                    padding: EdgeInsets.zero,
+                    backgroundColor: colors.surfaceElevated,
+                    foregroundColor: colors.textSecondary,
+                    side: BorderSide(color: colors.border),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(controlRadius),
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: AnimatedSwitcher(
+                    duration: AppMotion.feedbackDurationOf(context),
+                    switchInCurve: AppMotion.revealCurve,
+                    switchOutCurve: AppMotion.collapseCurve,
+                    transitionBuilder: AppMotion.iconTransition,
+                    child: Icon(
+                      isDark
+                          ? Icons.light_mode_outlined
+                          : Icons.dark_mode_outlined,
+                      key: ValueKey(isDark),
+                      size: 18,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+        return SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: AppTokens.space12,
+            runSpacing: AppTokens.space10,
+            children: [brand, controls],
+          ),
+        );
+      },
+    );
+  }
+}
+
+enum _ServerFieldError { required, invalid }
+
+enum _LoginBannerKind { networkBusy, credentialRestoreFailed }
+
+class _SubmissionFailure {
+  const _SubmissionFailure.banner(this.kind) : error = null;
+  const _SubmissionFailure.error(this.error) : kind = null;
+
+  final _LoginBannerKind? kind;
+  final Object? error;
+
+  bool get isCredentialFailure =>
+      kind == null && loginErrorKindOf(error!) == LoginErrorKind.authentication;
+
+  _LoginError resolve(AppStrings strings) {
+    return switch (kind) {
+      _LoginBannerKind.networkBusy => _LoginError(
+        title: strings.loginFailedTitle,
+        body: strings.loginNetworkBusy,
+      ),
+      _LoginBannerKind.credentialRestoreFailed => _LoginError(
+        title: strings.loginFailedTitle,
+        body: strings.credentialSaveRestoreFailed,
+      ),
+      null => _errorTextFor(strings, error!),
+    };
+  }
+}
+
+_LoginError _errorTextFor(AppStrings strings, Object error) {
+  switch (loginErrorKindOf(error)) {
+    case LoginErrorKind.validation:
+      return _LoginError(
+        title: strings.loginFailedTitle,
+        body: error is LoginValidationException
+            ? strings.localizeRuntimeError(error.message)
+            : strings.loginErrorEmailRequired,
+      );
+    case LoginErrorKind.authentication:
+      return _LoginError(
+        title: strings.loginFailedTitle,
+        body: strings.loginErrorAuthenticationBody,
+      );
+    case LoginErrorKind.accountExists:
+      return _LoginError(
+        title: strings.loginFailedTitle,
+        body: strings.loginErrorAccountExistsBody,
+      );
+    case LoginErrorKind.network:
+      return _LoginError(
+        title: strings.loginErrorNetworkTitle,
+        body: strings.loginErrorNetworkBody,
+      );
+    case LoginErrorKind.timeout:
+      return _LoginError(
+        title: strings.loginErrorNetworkTitle,
+        body: strings.loginErrorTimeoutBody,
+      );
+    case LoginErrorKind.server:
+      return _LoginError(
+        title: strings.loginFailedTitle,
+        body: strings.loginErrorServerBody,
+      );
+    case LoginErrorKind.rateLimited:
+      return _LoginError(
+        title: strings.loginFailedTitle,
+        body: strings.loginErrorRateLimitedBody,
+      );
+    case LoginErrorKind.registrationFailed:
+      return _LoginError(
+        title: strings.loginFailedTitle,
+        body: strings.loginErrorRegistrationFailedBody,
+      );
+    case LoginErrorKind.unknown:
+      return _LoginError(title: strings.loginErrorUnknownTitle);
+  }
+}
+
+bool get _usesWindowsWindowControls => !kIsWeb && Platform.isWindows;
+
+class _LoginError {
+  const _LoginError({required this.title, this.body});
+
+  final String title;
+  final String? body;
+}
+
+class _LoginErrorBanner extends StatelessWidget {
+  const _LoginErrorBanner({required this.error});
+
+  final _LoginError error;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = P2WlanColors.of(context);
+    final text = c.dangerText;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.error_outline_rounded, size: 18, color: text),
+        const SizedBox(width: AppTokens.space8),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                error.title,
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.35,
+                  fontWeight: FontWeight.w600,
+                  color: text,
+                ),
+              ),
+              if (error.body != null) ...[
+                const SizedBox(height: 2),
+                Text(
+                  error.body!,
+                  style: TextStyle(fontSize: 12, height: 1.35, color: text),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}

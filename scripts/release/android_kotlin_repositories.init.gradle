@@ -1,0 +1,21 @@
+// The Flutter SDK is an included build: root plugin repositories do not apply to it.
+def flutterRoot = System.getenv('FLUTTER_ROOT')
+if (flutterRoot) {
+    def flutterGradle = new File(flutterRoot, 'packages/flutter_tools/gradle').canonicalFile
+    gradle.beforeSettings { settings ->
+        if (settings.settingsDir.canonicalFile == flutterGradle) {
+            def repositories = settings.pluginManagement.repositories
+            repositories.maven {
+                name = 'P2wlanKotlinPluginCentralMirror'
+                url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+                // Resolve the plugin's Central libraries here before the portal
+                // redirects their requests to the same rate-limited endpoint.
+                // Gradle plugin marker modules still use the plugin portal.
+                content { excludeModuleByRegex('.*', '.*[.]gradle[.]plugin') }
+            }
+            repositories.gradlePluginPortal {
+                content { excludeGroup('org.jetbrains.kotlin') }
+            }
+        }
+    }
+}

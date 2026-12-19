@@ -1,0 +1,75 @@
+# 工程质量与架构边界
+
+本文说明 P2WLAN 代码库的设计原则、模块边界与质量门禁。
+
+## 核心设计原则
+
+### 单一状态所有者
+
+每个核心运行事实只能由一个组件作为权威状态所有者：
+
+- Control 的设备与房间权限状态；
+- WireGuard 传输会话与密钥代际；
+- Direct / Relay 当前活跃路径与转换状态；
+- UDP socket 身份与生命周期；
+- DPLPMTUD 路径 MTU 状态；
+- 房间成员资格与本地发送授权。
+
+跨异步边界（`await`、channel、后台任务或缓存）传递状态快照时，必须附带 generation / revision / session 等 fencing identity，并在实际执行写入、提交或状态迁移前重新校验，避免过期异步结果覆盖当前状态。
+
+### 清晰的数据面阶段
+
+业务包按路由、排队、加密、路径选择、发送与接收校验拆分职责。控制包与探测包可复用底层传输，但保持独立调度与重放/密钥边界，避免探测波动干扰业务密钥状态与重放窗口。
+
+### 有界资源与可观测失败
+
+所有长期运行的队列、缓存、重试与后台任务都必须具备明确的容量上限、超时或生命周期限制、取消路径以及可观测的失败/丢弃计数。禁止无上限排队或静默吞掉失败；对于交付结果不确定的操作采取 fail-closed 策略，避免同一密文在多路径间重复重放。
+
+### 锁与错误边界
+
+- 默认不持锁跨网络 I/O、休眠或无界 `await`；确因协议顺序需要持锁时，须有明确超时、说明与并发测试。
+- 预期失败采用结构化错误或稳定 reason code，不依赖日志字符串反推状态机。
+- 生产代码不因网络波动、远端状态、用户输入或正常生命周期竞争而 panic。
+
+## 模块边界与 daemon 组织
+
+Rust crate 用于隔离可复用协议与平台能力，daemon 子模块则围绕独立状态所有权与可测试决策逻辑拆分，避免出现纯搬运函数、循环依赖或共享内部锁：
+
+- **标准 Rust 模块**：`udp/`、`transport/`、`dplpmtud/`、`network_outbound/`、`relay_runtime/`、`relay/` 等拥有独立模块作用域与单元测试；
+- **`include!` 子模块**：`lib/daemon/`、`lib/direct_runtime/`、`peer/manager/` 保持「薄父模块 + 按职责拆分的子文件」，共享同一父级模块作用域。
+
+在具体职责上：
+
+- `dplpmtud/` 将尺寸换算、路径标识、wire 编解码与状态机（`state_machine.rs`）解耦，`runtime.rs` 仅管理工作协程与预算发布；
+- `transport/` 集中管理会话轮换、密钥生命周期与加解密；
+- `peer/path_observability.rs` 作为路径状态迁移与有界事件记录的唯一入口。
+
+## 源码健康与质量门禁
+
+`scripts/quality/check_code_health.py` 用于限制生产代码文件与函数的体积上限。对于既有模块相对 `main` 基线实行只能缩小、不能回弹的棘轮门禁：
+
+```bash
+python3 scripts/quality/check_code_health.py --base-ref main
+```
+
+精准运行指定场景的 Rust 测试时，使用 `scripts/quality/run_rust_tests.py`，按 Cargo 构建产物精确枚举测试目标：
+
+```bash
+python3 scripts/quality/run_rust_tests.py dplpmtud
+python3 scripts/quality/run_rust_tests.py hard_hard_ --each
+python3 scripts/quality/run_rust_tests.py hard_hard_ --package p2pnet-nat --each
+```
+
+工作区依赖审计、CI 必须门禁闭包检查与文档一致性校验分别由以下脚本保证：
+
+- `scripts/quality/check_required_gates.py`
+- `scripts/security/dependency_reports.py`
+- `scripts/docs/verify_repository.py`
+
+## 变更与测试分层
+
+涉及连接、并发或数据面的变更应明确状态所有者、fencing identity、资源上界以及故障退化路径，并按如下层次补充验证：
+
+- **单元测试**：覆盖纯逻辑、边界条件与状态机迁移；
+- **集成与确定性仿真测试**：覆盖生命周期、rekey、route、room 与 NAT-sim 场景，优先采用显式事件与超时控制，避免靠盲等 `sleep` 碰运气；
+- **实机与公网验收**：涉及真实 TUN、Windows 服务/UAC、移动端或真实公网 NAT 的改动，明确区分本地单测与真实环境验证范围，不在未实测时声明真机通过。

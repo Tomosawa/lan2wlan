@@ -1,0 +1,269 @@
+name: Package Test Builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".fvmrc"
+      - ".github/workflows/package-test.yml"
+      - "apps/flutter_client/**"
+      - "client/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "contracts/**"
+      - "scripts/build_android_native.sh"
+      - "scripts/release/**"
+      # Close same-head network/CI prerequisites; regression checks read the dependency graph.
+      - ".github/workflows/**"
+      - "scripts/dplpmtud/**"
+      - "docs/reference/networking.md"
+      - "scripts/mtu-smoke.sh"
+      - "scripts/quality/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".fvmrc"
+      - ".github/workflows/package-test.yml"
+      - "apps/flutter_client/**"
+      - "client/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "contracts/**"
+      - "scripts/build_android_native.sh"
+      - "scripts/release/**"
+      # Close same-head network/CI prerequisites; regression checks read the dependency graph.
+      - ".github/workflows/**"
+      - "scripts/dplpmtud/**"
+      - "docs/reference/networking.md"
+      - "scripts/mtu-smoke.sh"
+      - "scripts/quality/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  # A commit validation (push / pull_request) and a periodic health check
+  # (schedule / workflow_dispatch) are different obligations for the same
+  # ref. Sharing one concurrency group let a scheduled run cancel an
+  # in-flight commit validation, so each event class gets its own group and
+  # only a pull request cancels its own superseded predecessors.
+  group: package-test-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 test DMG
+    runs-on: macos-15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          architecture: arm64
+          cache: true
+
+      - name: Set up Rust arm64 target
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Enable macOS desktop
+        working-directory: apps/flutter_client
+        run: flutter config --enable-macos-desktop
+
+      - name: Flutter dependencies
+        working-directory: apps/flutter_client
+        run: flutter pub get
+
+      - name: Restore Flutter-managed source files
+        run: bash scripts/release/hermetic_build.sh restore --macos
+
+      - name: Build Flutter macOS app
+        working-directory: apps/flutter_client
+        run: >
+          bash ../../scripts/release/build_flutter_client.sh macos
+          --release
+          --split-debug-info build/symbols/macos-arm64
+
+      - name: Restore Flutter-managed source files after build
+        run: bash scripts/release/hermetic_build.sh restore --macos
+
+      - name: Build arm64 daemon
+        run: cargo build -p p2wlan-daemon --release --target aarch64-apple-darwin
+
+      - name: Assemble and verify macOS DMG
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          src="apps/flutter_client/build/macos/Build/Products/Release/lan2wlan.app"
+          daemon="target/aarch64-apple-darwin/release/p2wlan-daemon"
+          work="$RUNNER_TEMP/p2wlan-macos-arm64"
+          app="$work/lan2wlan.app"
+          dmg="$RUNNER_TEMP/p2wlan-macos-arm64.dmg"
+
+          test -d "$src"
+          test -x "$daemon"
+          rm -rf "$work" "$dmg"
+          mkdir -p "$work"
+          ditto "$src" "$app"
+          install -m 0755 "$daemon" "$app/Contents/Resources/p2wlan-daemon"
+
+          echo "Flutter executable architecture:"
+          file "$app/Contents/MacOS/lan2wlan"
+          echo "Daemon architecture:"
+          file "$app/Contents/Resources/p2wlan-daemon"
+          lipo -info "$app/Contents/MacOS/lan2wlan" | grep -Eq 'arm64|Apple silicon'
+          lipo -info "$app/Contents/Resources/p2wlan-daemon" | grep -Eq 'arm64|Apple silicon'
+
+          python3 scripts/release/verify_release_identity.py \
+            --release \
+            --daemon "$app/Contents/Resources/p2wlan-daemon" \
+            --app-info "$app/Contents/Info.plist" \
+            --expected-commit "$EXPECTED_COMMIT"
+
+          # Ad-hoc signing is sufficient for CI packaging. Distribution
+          # notarization remains deliberately outside this task.
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ln -s /Applications "$work/Applications"
+          hdiutil create \
+            -volname "P2WLAN Test" \
+            -srcfolder "$work" \
+            -ov \
+            -format UDZO \
+            "$dmg" >/dev/null
+
+          mkdir -p dist-test
+          cp "$dmg" dist-test/p2wlan-macos-arm64-test.dmg
+          shasum -a 256 dist-test/p2wlan-macos-arm64-test.dmg \
+            > dist-test/p2wlan-macos-arm64-test.dmg.sha256
+
+      - name: Upload macOS test package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p2wlan-macos-arm64-test
+          path: dist-test/
+          if-no-files-found: error
+          retention-days: 14
+
+  android-arm64:
+    name: Android arm64 test APK
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Prepare isolated Android plugin repositories
+        shell: bash
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/p2wlan-android-gradle
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/test_android_gradle_repositories.py -v
+          python3 -B scripts/release/prepare_android_gradle_repositories.py \
+            --gradle-user-home "$GRADLE_USER_HOME" --flutter-sdk "$FLUTTER_ROOT"
+          printf 'GRADLE_USER_HOME=%s\n' "$GRADLE_USER_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up Rust Android target
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          targets: aarch64-linux-android
+
+      - name: Configure Android NDK for Rust bridge
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/test_android_ndk.py -v
+          python3 -B scripts/release/prepare_android_ndk.py \
+            --flutter-sdk "$FLUTTER_ROOT" \
+            --work-dir "$RUNNER_TEMP/p2wlan-android-ndk" \
+            --github-env "$GITHUB_ENV" \
+            --android-local-properties "$GITHUB_WORKSPACE/apps/flutter_client/android/local.properties" \
+            --android-sdk-root "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" \
+            --source-commit "$(git rev-parse HEAD)"
+
+      - name: Upload Android NDK input evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p2wlan-android-ndk-input-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p2wlan-android-ndk/evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Flutter dependencies
+        working-directory: apps/flutter_client
+        run: flutter pub get
+
+      - name: Restore Flutter-managed source files
+        run: bash scripts/release/hermetic_build.sh restore
+
+      - name: Build arm64 APK
+        working-directory: apps/flutter_client
+        env:
+          P2WLAN_ANDROID_ABIS: arm64-v8a
+          # Package-test builds never receive production release signing
+          # material. The tag-only release workflow is the sole owner of the
+          # stable key; this APK is release-mode but debug-signed for CI only.
+          P2WLAN_ALLOW_DEBUG_RELEASE_SIGNING: "1"
+        run: |
+          bash ../../scripts/release/build_flutter_client.sh apk \
+            --release \
+            --target-platform android-arm64 \
+            --split-per-abi \
+            --split-debug-info build/symbols/android-arm64
+
+      - name: Restore Flutter-managed source files after build
+        run: bash scripts/release/hermetic_build.sh restore
+
+      - name: Verify and stage arm64 APK
+        working-directory: apps/flutter_client
+        run: |
+          set -euo pipefail
+          apk="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+          test -f "$apk"
+          actual_abis="$(unzip -Z1 "$apk" \
+            | sed -n 's#^lib/\([^/]*\)/.*#\1#p' \
+            | sort -u \
+            | paste -sd, -)"
+          if [[ "$actual_abis" != "arm64-v8a" ]]; then
+            echo "Expected only arm64-v8a in $apk, found: ${actual_abis:-none}" >&2
+            exit 1
+          fi
+          echo "android_apk_sha256=$(sha256sum "$apk" | awk '{print $1}')"
+          mkdir -p ../../dist-test
+          cp "$apk" ../../dist-test/p2wlan-android-arm64-ci-test.apk
+          sha256sum ../../dist-test/p2wlan-android-arm64-ci-test.apk \
+            > ../../dist-test/p2wlan-android-arm64-ci-test.apk.sha256
+
+      - name: Upload Android test package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p2wlan-android-arm64-test
+          path: dist-test/
+          if-no-files-found: error
+          retention-days: 14

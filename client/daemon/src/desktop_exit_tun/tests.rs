@@ -35,15 +35,30 @@ async fn installs_and_releases_native_routes() {
             .and_then(|route| route.interface_name)
     };
     let before = DNS.map(probe);
-    let exit = TunExit::open("10.42.0.0/24", "test-overlay", &[])
+    #[cfg(target_os = "windows")]
+    let (underlay, endpoints) = {
+        let destination = "192.0.2.123";
+        let physical = probe(destination).expect("a Windows runner has an IPv4 uplink");
+        (
+            (destination, physical),
+            vec!["192.0.2.123:443".parse().unwrap()],
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let endpoints = [];
+    let exit = TunExit::open("10.42.0.0/24", "test-overlay", &endpoints)
         .await
         .unwrap();
     let interface = exit.device.name().to_owned();
     let through_exit = DNS.map(probe);
+    #[cfg(target_os = "windows")]
+    let exception = probe(underlay.0);
     drop(exit);
     let after = DNS.map(probe);
     for selected in through_exit {
         assert!(selected.is_some_and(|selected| selected.eq_ignore_ascii_case(&interface)));
     }
     assert_eq!(after, before);
+    #[cfg(target_os = "windows")]
+    assert_eq!(exception.as_deref(), Some(underlay.1.as_str()));
 }

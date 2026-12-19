@@ -125,11 +125,12 @@ fn capture_error(interface: &str) -> Option<io::Error> {
     DNS.into_iter().find_map(|address| {
         let route = address.parse().ok().and_then(p2pnet_netbind::resolve_route);
         let routes_into_exit = route
-            .and_then(|route| route.interface_name)
+            .as_ref()
+            .and_then(|route| route.interface_name.as_deref())
             .is_some_and(|selected| selected.eq_ignore_ascii_case(interface));
         (!routes_into_exit).then(|| {
             io::Error::other(format!(
-                "exit interface did not capture the route to {address}"
+                "exit interface {interface} did not capture the route to {address}: {route:?}"
             ))
         })
     })

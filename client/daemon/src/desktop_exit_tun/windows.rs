@@ -1,16 +1,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::ptr;
 use std::time::Duration;
 
 use ipnet::IpNet;
 use windows_sys::Win32::Foundation::ERROR_OBJECT_ALREADY_EXISTS;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, GetBestRoute2,
-    InitializeIpForwardEntry, IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2,
+    CreateIpForwardEntry2, DeleteIpForwardEntry2, GetBestRoute2, InitializeIpForwardEntry,
+    IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
     SOCKADDR_IN6_0, SOCKADDR_INET,
@@ -34,13 +33,19 @@ impl Network {
             if !seen.insert(address) {
                 continue;
             }
+            let Some(interface_index) =
+                p2pnet_netbind::resolve_route(address).and_then(|route| route.interface_index)
+            else {
+                // DNS can return a family that the physical network lacks.
+                continue;
+            };
             let mut original = initialized_row();
             let mut source = sockaddr(address);
             // SAFETY: GetBestRoute2 only borrows initialized stack storage for this call.
             let result = unsafe {
                 GetBestRoute2(
                     ptr::null(),
-                    0,
+                    interface_index,
                     ptr::null(),
                     &sockaddr(address),
                     0,
@@ -48,10 +53,7 @@ impl Network {
                     &mut source,
                 )
             };
-            if result != 0 {
-                // DNS may return a family absent on this physical network.
-                continue;
-            }
+            check(result)?;
             let mut row = initialized_row();
             row.InterfaceLuid = original.InterfaceLuid;
             row.InterfaceIndex = original.InterfaceIndex;
@@ -75,19 +77,24 @@ impl Network {
         interface: &str,
         routes: &BTreeSet<IpNet>,
     ) -> io::Result<()> {
-        let wide: Vec<u16> = interface.encode_utf16().chain([0]).collect();
-        // SAFETY: The C union holds integral values, and the alias is NUL-terminated.
-        let mut luid = unsafe { std::mem::zeroed::<NET_LUID_LH>() };
-        check(unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) })?;
+        let prefixes = routes
+            .iter()
+            .map(|route| format!("'{route}'"))
+            .collect::<Vec<_>>()
+            .join(",");
         // The only alias passed here is our own fixed Wintun name.
         let script = format!(
             r#"
             $ErrorActionPreference = 'Stop'
             $name = '{interface}'
-            Set-NetIPInterface -InterfaceAlias $name -AddressFamily IPv4 -InterfaceMetric 1 -PolicyStore ActiveStore
-            Set-NetIPInterface -InterfaceAlias $name -AddressFamily IPv6 -InterfaceMetric 1 -NlMtuBytes {MAX_PACKET} -DadTransmits 0 -RouterDiscovery Disabled -PolicyStore ActiveStore
+            Set-NetIPInterface -InterfaceAlias $name -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 1 -DadTransmits 0 -PolicyStore ActiveStore
+            Set-NetIPInterface -InterfaceAlias $name -AddressFamily IPv6 -AutomaticMetric Disabled -InterfaceMetric 1 -NlMtuBytes {MAX_PACKET} -DadTransmits 0 -RouterDiscovery Disabled -PolicyStore ActiveStore
             if (-not (Get-NetIPAddress -InterfaceAlias $name -IPAddress '{ADDRESS_V6}' -ErrorAction SilentlyContinue)) {{
                 New-NetIPAddress -InterfaceAlias $name -IPAddress '{ADDRESS_V6}' -PrefixLength 128 -PolicyStore ActiveStore | Out-Null
+            }}
+            foreach ($prefix in @({prefixes})) {{
+                $hop = if ($prefix.Contains(':')) {{ '::' }} else {{ '0.0.0.0' }}
+                New-NetRoute -DestinationPrefix $prefix -InterfaceAlias $name -NextHop $hop -RouteMetric 0 -PolicyStore ActiveStore | Out-Null
             }}
             Set-DnsClientServerAddress -InterfaceAlias $name -ServerAddresses ('{dns4}', '{dns6}')
         "#,
@@ -110,23 +117,14 @@ impl Network {
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        for route in routes {
-            let mut row = initialized_row();
-            row.InterfaceLuid = luid;
-            row.DestinationPrefix = IP_ADDRESS_PREFIX {
-                Prefix: sockaddr(route.network()),
-                PrefixLength: route.prefix_len(),
-            };
-            row.NextHop = match route {
-                IpNet::V4(_) => sockaddr(Ipv4Addr::UNSPECIFIED.into()),
-                IpNet::V6(_) => sockaddr(Ipv6Addr::UNSPECIFIED.into()),
-            };
-            row.Metric = 0;
-            // With the adapter closed, Windows removes its active capture routes.
-            create(&row)?;
-        }
-        if let Some(error) = super::capture_error(interface) {
-            return Err(error);
+        // Wintun can report a configured adapter before Windows finishes
+        // selecting its address and publishing the route to Winsock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while let Some(error) = super::capture_error(interface) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
         Ok(())
     }

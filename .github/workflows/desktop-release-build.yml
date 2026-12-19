@@ -62,9 +62,11 @@ jobs:
 
       - name: Verify native macOS TUN route ownership
         shell: bash
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
           set -euo pipefail
-          binary="$(cargo test -p p2wlan-daemon --lib --release --locked --no-run \
+          binary="$(cargo test -p p2wlan-daemon --lib --locked --no-run \
             --target '${{ matrix.rust_target }}' --message-format=json | \
             jq -s -er '[.[] | select(.profile.test and .target.name == "p2pnet_daemon" and .executable)] | last.executable')"
           "$binary" desktop_exit_tun::tests
@@ -218,14 +220,13 @@ jobs:
       - name: Restore SDK-migrated files (pre-build)
         run: bash scripts/release/hermetic_build.sh restore
 
-      - name: Build Windows daemon and CLI
-        run: cargo build -p p2wlan-daemon -p p2wlan-cli --release
-
       - name: Verify native Windows TUN route ownership
         shell: pwsh
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
           $ErrorActionPreference = 'Stop'
-          $messages = cargo test -p p2wlan-daemon --lib --release --locked --no-run --message-format=json
+          $messages = cargo test -p p2wlan-daemon --lib --locked --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { throw 'Could not build the TUN tests' }
           $binary = $messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
             Where-Object { $_.profile.test -and $_.target.name -eq 'p2pnet_daemon' -and $_.executable } |
@@ -236,6 +237,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'TUN unit tests failed' }
           & $binary --ignored --exact desktop_exit_tun::tests::installs_and_releases_native_routes
           if ($LASTEXITCODE -ne 0) { throw 'TUN route ownership test failed' }
+
+      - name: Build Windows daemon and CLI
+        run: cargo build -p p2wlan-daemon -p p2wlan-cli --release
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
